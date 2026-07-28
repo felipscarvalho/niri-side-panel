@@ -44,7 +44,8 @@ flatpak info md.obsidian.Obsidian
 ## Instalação
 
 O instalador compila o binário, cria a configuração inicial sem sobrescrever
-uma existente, instala o unit file do systemd e copia o plugin local do DMS:
+uma existente, instala o plugin local do DMS e habilita/inicia o serviço
+systemd do usuário:
 
 ```sh
 ./scripts/install.sh
@@ -57,19 +58,26 @@ Ele instala:
 - plugin em `~/.config/DankMaterialShell/plugins/niriSidePanel`;
 - unit file em `~/.config/systemd/user/niri-side-panel.service`.
 
-Garanta que `~/.local/bin` esteja no `PATH` da sessão gráfica.
+Para apenas instalar o serviço sem habilitá-lo:
+
+```sh
+./scripts/install.sh --no-enable-service
+```
+
+Os atalhos e o widget DMS usam o caminho absoluto do executável e não dependem
+de `~/.local/bin` estar no `PATH` da sessão gráfica.
 
 ### Configuração obrigatória do niri
 
 Mescle [integrations/niri/config.kdl](integrations/niri/config.kdl) no seu
 `~/.config/niri/config.kdl`. O trecho cria o workspace de estacionamento,
-regras para as duas janelas Flatpak, inicia o daemon e adiciona estes atalhos:
+regras para as duas janelas Flatpak e adiciona estes atalhos:
 
 | Atalho | Ação |
 |---|---|
-| `Mod+Shift+T` | alternar TickTick |
-| `Mod+Shift+O` | alternar Obsidian |
-| `Mod+Shift+Escape` | fechar qualquer painel |
+| `Mod+Ctrl+T` | alternar TickTick |
+| `Mod+Ctrl+O` | alternar Obsidian |
+| `Mod+Ctrl+Escape` | fechar qualquer painel |
 
 Valide e recarregue:
 
@@ -78,20 +86,24 @@ niri validate
 niri msg action load-config-file
 ```
 
-O exemplo usa `spawn-at-startup` para que o daemon herde `NIRI_SOCKET`
-diretamente do niri. Essa linha será executada no próximo início da sessão; para
-testar imediatamente, rode `niri-side-panel daemon` em um terminal.
-
-Como alternativa, remova `spawn-at-startup` do `config.kdl` e use o serviço:
+Confira o serviço iniciado pelo instalador:
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now niri-side-panel.service
+systemctl --user status niri-side-panel.service
+niri-side-panel --json status
 ```
 
-Use apenas uma das duas formas de inicialização. Se o serviço systemd registrar
-que `NIRI_SOCKET` não está definido, prefira `spawn-at-startup` ou importe o
-ambiente da sessão no systemd.
+Em uma atualização, o instalador encerra uma instância antiga do daemon antes
+de iniciar a nova versão pelo systemd.
+
+Ao atualizar da versão `0.1.0`, remova estas entradas antigas do niri:
+
+- `spawn-at-startup "niri-side-panel" "daemon"`;
+- atalhos que executem apenas `"niri-side-panel"` sem caminho absoluto;
+- `Mod+Shift+T`, que entra em conflito com os binds gerados pelo DMS.
+
+Em seguida, mescle novamente o arquivo KDL atual, que usa `Mod+Ctrl` e resolve o
+executável por `$HOME/.local/bin`.
 
 ### Integração com Dank Material Shell
 
@@ -177,7 +189,8 @@ niri-side-panel reload
 ## Limitações conhecidas
 
 - `__sidepanel` é um workspace nomeado normal e aparece no overview do niri. O
-  niri ainda não expõe um workspace scratchpad oculto.
+  niri ainda não expõe um workspace scratchpad oculto. O daemon impede que ele
+  permaneça ativo e move janelas não configuradas para um workspace normal.
 - O matcher escolhe a janela mais recentemente usada quando uma aplicação
   possui várias janelas com o mesmo `app_id`.
 - Uma atualização futura do protocolo IPC do niri pode exigir atualizar a

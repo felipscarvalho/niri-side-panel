@@ -419,10 +419,16 @@ impl State {
         if !self.niri_connected || self.workspaces.is_empty() {
             bail!("niri state is not available yet; try again in a moment");
         }
-        if self.stash_workspace().is_none() {
+        let Some(stash) = self.stash_workspace() else {
             bail!(
                 "named workspace {:?} does not exist; add it to niri's config.kdl \
                  as shown in integrations/niri/config.kdl",
+                self.config.general.stash_workspace
+            );
+        };
+        if stash.is_focused {
+            bail!(
+                "the parking workspace {:?} is focused; switch to a regular workspace and try again",
                 self.config.general.stash_workspace
             );
         }
@@ -471,6 +477,84 @@ impl State {
                     timestamp.map_or(0, |value| value.nanos),
                 )
             })
+    }
+
+    fn is_configured_panel_window(&self, window: &Window) -> bool {
+        self.config
+            .panels
+            .keys()
+            .any(|panel| self.config.panel_matches(panel, window.app_id.as_deref()))
+    }
+
+    fn replacement_workspace(&self, stash: &Workspace) -> Option<&Workspace> {
+        self.workspaces
+            .values()
+            .filter(|workspace| workspace.id != stash.id && workspace.output == stash.output)
+            .min_by_key(|workspace| (!workspace.is_active, workspace.idx))
+    }
+
+    fn foreign_stash_window_ids(&self, stash_id: u64) -> Vec<u64> {
+        self.windows
+            .values()
+            .filter(|window| {
+                window.workspace_id == Some(stash_id)
+                    && window.app_id.is_some()
+                    && !self.is_configured_panel_window(window)
+            })
+            .map(|window| window.id)
+            .collect()
+    }
+
+    async fn keep_stash_reserved(&mut self) -> Result<()> {
+        let Some(stash) = self.stash_workspace().cloned() else {
+            return Ok(());
+        };
+
+        let replacement = self
+            .replacement_workspace(&stash)
+            .cloned()
+            .context("the parking workspace has no neighboring workspace on its output")?;
+
+        let foreign_windows = self.foreign_stash_window_ids(stash.id);
+
+        if foreign_windows.is_empty() && !stash.is_active {
+            return Ok(());
+        }
+
+        let original_focused_workspace = self.focused_workspace().map(|workspace| workspace.id);
+        let mut niri = NiriClient::connect().await?;
+
+        for window_id in &foreign_windows {
+            niri.action(Action::MoveWindowToWorkspace {
+                window_id: Some(*window_id),
+                reference: WorkspaceReferenceArg::Id(replacement.id),
+                focus: false,
+            })
+            .await?;
+        }
+
+        if stash.is_active {
+            niri.action(Action::FocusWorkspace {
+                reference: WorkspaceReferenceArg::Id(replacement.id),
+            })
+            .await?;
+            if let Some(workspace_id) = original_focused_workspace
+                && workspace_id != stash.id
+                && workspace_id != replacement.id
+            {
+                niri.action(Action::FocusWorkspace {
+                    reference: WorkspaceReferenceArg::Id(workspace_id),
+                })
+                .await?;
+            }
+        }
+
+        tracing::info!(
+            workspace = self.config.general.stash_workspace,
+            moved_windows = foreign_windows.len(),
+            "parking workspace reserved"
+        );
+        Ok(())
     }
 
     fn begin_transition(&mut self) {
@@ -533,6 +617,13 @@ impl State {
     }
 
     async fn handle_niri_event(&mut self, event: Event) {
+        let maintain_stash = matches!(
+            &event,
+            Event::WorkspacesChanged { .. }
+                | Event::WorkspaceActivated { .. }
+                | Event::WindowsChanged { .. }
+                | Event::WindowOpenedOrChanged { .. }
+        );
         let focus_change = match &event {
             Event::WindowFocusChanged { id } => Some(*id),
             _ => None,
@@ -543,6 +634,10 @@ impl State {
         };
 
         self.apply_niri_event(event);
+
+        if maintain_stash && let Err(error) = self.keep_stash_reserved().await {
+            tracing::warn!(%error, "failed to reserve the parking workspace");
+        }
 
         if let Some(active) = &self.active {
             let panel_is_still_visible = self
@@ -822,5 +917,79 @@ struct SocketGuard(PathBuf);
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use niri_ipc::WindowLayout;
+
+    use super::*;
+    use crate::config::EXAMPLE_CONFIG;
+
+    fn test_state() -> State {
+        let config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        State::new(config, PathBuf::new(), tx)
+    }
+
+    fn workspace(id: u64, idx: u8, name: Option<&str>, active: bool) -> Workspace {
+        Workspace {
+            id,
+            idx,
+            name: name.map(str::to_owned),
+            output: Some("DP-1".into()),
+            is_urgent: false,
+            is_active: active,
+            is_focused: active,
+            active_window_id: None,
+        }
+    }
+
+    fn window(id: u64, app_id: Option<&str>, workspace_id: u64) -> Window {
+        Window {
+            id,
+            title: None,
+            app_id: app_id.map(str::to_owned),
+            pid: None,
+            workspace_id: Some(workspace_id),
+            is_focused: false,
+            is_floating: false,
+            is_urgent: false,
+            layout: WindowLayout {
+                pos_in_scrolling_layout: None,
+                tile_size: (100.0, 100.0),
+                window_size: (100, 100),
+                tile_pos_in_workspace_view: None,
+                window_offset_in_tile: (0.0, 0.0),
+            },
+            focus_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn replacement_prefers_the_active_workspace_on_the_same_output() {
+        let mut state = test_state();
+        let stash = workspace(1, 1, Some("__sidepanel"), false);
+        state.workspaces.insert(stash.id, stash.clone());
+        state.workspaces.insert(2, workspace(2, 2, None, false));
+        state.workspaces.insert(3, workspace(3, 3, None, true));
+
+        assert_eq!(state.replacement_workspace(&stash).unwrap().id, 3);
+    }
+
+    #[test]
+    fn only_foreign_windows_are_evacuated_from_the_stash() {
+        let mut state = test_state();
+        state.windows.insert(1, window(1, Some("ticktick"), 10));
+        state
+            .windows
+            .insert(2, window(2, Some("md.obsidian.Obsidian"), 10));
+        state
+            .windows
+            .insert(3, window(3, Some("Vivaldi-flatpak"), 10));
+        state.windows.insert(4, window(4, None, 10));
+
+        assert_eq!(state.foreign_stash_window_ids(10), vec![3]);
     }
 }

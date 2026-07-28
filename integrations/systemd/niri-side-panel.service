@@ -1,7 +1,7 @@
 [Unit]
 Description=Niri side-panel daemon
-PartOf=graphical-session.target
-After=graphical-session.target
+PartOf=graphical-session.target niri.service
+After=graphical-session.target niri.service
 
 [Service]
 Type=simple

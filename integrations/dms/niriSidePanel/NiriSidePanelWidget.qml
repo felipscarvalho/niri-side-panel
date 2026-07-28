@@ -14,7 +14,11 @@ PluginComponent {
     property string errorText: ""
     property int commandSerial: 0
 
-    readonly property string binaryPath: pluginData.binaryPath || "niri-side-panel"
+    readonly property string defaultBinaryPath: Quickshell.env("HOME") + "/.local/bin/niri-side-panel"
+    readonly property string configuredBinaryPath: pluginData.binaryPath || ""
+    readonly property string binaryPath: configuredBinaryPath === "" || configuredBinaryPath === "niri-side-panel"
+        ? defaultBinaryPath
+        : configuredBinaryPath
     readonly property string panelSide: pluginData.side || "right"
     readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 34) / 100
     readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 40) / 100

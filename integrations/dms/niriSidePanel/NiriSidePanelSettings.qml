@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell
 import qs.Common
 import qs.Widgets
 import qs.Modules.Plugins
@@ -27,7 +28,7 @@ PluginSettings {
         settingKey: "binaryPath"
         label: "Executable"
         description: "Command or full path for niri-side-panel."
-        defaultValue: "niri-side-panel"
+        defaultValue: Quickshell.env("HOME") + "/.local/bin/niri-side-panel"
         placeholder: "/home/user/.local/bin/niri-side-panel"
     }
 

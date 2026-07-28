@@ -2,7 +2,7 @@
   "id": "niriSidePanel",
   "name": "Niri Side Panels",
   "description": "Open TickTick and Obsidian as tiled side panels",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "niri-side-panel",
   "type": "widget",
   "capabilities": [
