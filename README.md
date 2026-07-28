@@ -87,8 +87,8 @@ as regras das janelas Flatpak e estes atalhos:
 
 | Atalho | Ação |
 |---|---|
-| `Mod+Ctrl+T` | alternar TickTick |
-| `Mod+Ctrl+O` | alternar Obsidian |
+| `Mod+Ctrl+E` | alternar TickTick |
+| `Mod+Ctrl+D` | alternar Obsidian |
 | `Mod+Ctrl+Escape` | fechar qualquer painel |
 
 Para validar e recarregar manualmente:
