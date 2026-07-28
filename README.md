@@ -154,6 +154,31 @@ Para depurar, execute o daemon em um terminal:
 RUST_LOG=niri_side_panel=debug niri-side-panel daemon
 ```
 
+## Desinstalação
+
+O desinstalador encerra o daemon, desabilita o serviço systemd e remove o
+binário, o unit file e o plugin DMS:
+
+```sh
+./scripts/uninstall.sh
+```
+
+Por padrão, `~/.config/niri-side-panel` é preservado. Para remover também a
+configuração:
+
+```sh
+./scripts/uninstall.sh --purge
+```
+
+As entradas do `config.kdl` do niri não são alteradas automaticamente. Remova o
+workspace `__sidepanel`, as regras de janela e os três atalhos; depois execute:
+
+```sh
+niri validate
+niri msg action load-config-file
+dms restart
+```
+
 ## Configuração
 
 A configuração inicial já aponta para os IDs Flatpak corretos:
