@@ -1,0 +1,826 @@
+use std::collections::HashMap;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use niri_ipc::{Action, Event, SizeChange, Window, Workspace, WorkspaceReferenceArg};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+
+use crate::config::{Config, PanelConfig, Side};
+use crate::niri::{Client as NiriClient, EventStream};
+use crate::protocol::{self, ControlCommand, ControlReply};
+
+const TRANSITION_GRACE: Duration = Duration::from_millis(800);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+struct RestoreWindow {
+    id: u64,
+    width: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePanel {
+    name: String,
+    window_id: u64,
+    workspace_id: u64,
+    restore: Option<RestoreWindow>,
+    auto_hide: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPanel {
+    name: String,
+    config: PanelConfig,
+    workspace_id: u64,
+    restore: Option<RestoreWindow>,
+    launched_at: Instant,
+    show_when_ready: bool,
+}
+
+enum InternalEvent {
+    Niri(Event),
+    NiriDisconnected(String),
+    AutoHide(u64),
+}
+
+struct State {
+    config: Config,
+    config_path: PathBuf,
+    windows: HashMap<u64, Window>,
+    workspaces: HashMap<u64, Workspace>,
+    active: Option<ActivePanel>,
+    pending: HashMap<String, PendingPanel>,
+    niri_connected: bool,
+    suppress_auto_hide_until: Instant,
+    auto_hide_generation: u64,
+    internal_tx: mpsc::Sender<InternalEvent>,
+}
+
+impl State {
+    fn new(config: Config, config_path: PathBuf, internal_tx: mpsc::Sender<InternalEvent>) -> Self {
+        Self {
+            config,
+            config_path,
+            windows: HashMap::new(),
+            workspaces: HashMap::new(),
+            active: None,
+            pending: HashMap::new(),
+            niri_connected: false,
+            suppress_auto_hide_until: Instant::now(),
+            auto_hide_generation: 0,
+            internal_tx,
+        }
+    }
+
+    async fn handle_command(&mut self, command: ControlCommand) -> ControlReply {
+        let result = match command {
+            ControlCommand::Toggle {
+                panel,
+                width,
+                side,
+                auto_hide,
+            } => self.toggle(&panel, width, side, auto_hide).await,
+            ControlCommand::Show {
+                panel,
+                width,
+                side,
+                auto_hide,
+            } => self.show(&panel, width, side, auto_hide).await,
+            ControlCommand::Hide => self.hide().await,
+            ControlCommand::Status => return self.status(),
+            ControlCommand::Reload => self.reload().await,
+        };
+
+        match result {
+            Ok(message) => ControlReply::ok(message),
+            Err(error) => {
+                tracing::warn!(%error, "command rejected");
+                ControlReply::error(format!("{error:#}"))
+            }
+        }
+    }
+
+    async fn toggle(
+        &mut self,
+        panel: &str,
+        width: Option<f64>,
+        side: Option<Side>,
+        auto_hide: Option<bool>,
+    ) -> Result<String> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.name == panel)
+        {
+            return self.hide().await;
+        }
+        if let Some(pending) = self.pending.get_mut(panel) {
+            pending.show_when_ready = false;
+            return Ok(format!(
+                "{panel} launch canceled; the application will finish starting in the parking workspace"
+            ));
+        }
+        self.show(panel, width, side, auto_hide).await
+    }
+
+    async fn show(
+        &mut self,
+        panel: &str,
+        width: Option<f64>,
+        side: Option<Side>,
+        auto_hide: Option<bool>,
+    ) -> Result<String> {
+        let mut panel_config = self
+            .config
+            .panels
+            .get(panel)
+            .cloned()
+            .with_context(|| format!("unknown panel: {panel}"))?;
+        if let Some(width) = width {
+            if !(0.15..=0.80).contains(&width) {
+                bail!("--width must be between 0.15 and 0.80");
+            }
+            panel_config.width = width;
+        }
+        if let Some(side) = side {
+            panel_config.side = side;
+        }
+        if let Some(auto_hide) = auto_hide {
+            panel_config.auto_hide = auto_hide;
+        }
+        self.ensure_ready()?;
+
+        if let Some(active) = &self.active
+            && active.name == panel
+        {
+            let window_id = active.window_id;
+            let mut niri = NiriClient::connect().await?;
+            niri.action(Action::FocusWindow { id: window_id }).await?;
+            return Ok(format!("panel {panel} was already open"));
+        }
+
+        let workspace_id = self
+            .focused_workspace()
+            .map(|workspace| workspace.id)
+            .context("niri did not report a focused workspace")?;
+        let restore = self
+            .active
+            .as_ref()
+            .and_then(|active| active.restore.clone())
+            .or_else(|| {
+                self.focused_restore_window(self.active.as_ref().map(|active| active.window_id))
+            });
+
+        for pending in self.pending.values_mut() {
+            pending.show_when_ready = false;
+        }
+        if self.active.is_some() {
+            self.hide().await?;
+        }
+
+        if let Some(window) = self.find_panel_window(panel).cloned() {
+            self.pending.remove(panel);
+            self.place_panel(panel, &panel_config, window.id, workspace_id, restore)
+                .await?;
+            return Ok(format!("panel {panel} opened"));
+        }
+
+        if let Some(pending) = self.pending.get_mut(panel) {
+            pending.config = panel_config;
+            pending.workspace_id = workspace_id;
+            pending.restore = restore;
+            pending.show_when_ready = true;
+        } else {
+            self.launch_flatpak(panel, &panel_config).await?;
+            self.pending.insert(
+                panel.into(),
+                PendingPanel {
+                    name: panel.into(),
+                    config: panel_config,
+                    workspace_id,
+                    restore,
+                    launched_at: Instant::now(),
+                    show_when_ready: true,
+                },
+            );
+        }
+        Ok(format!(
+            "{panel} is starting; the panel will open as soon as its window appears"
+        ))
+    }
+
+    async fn place_panel(
+        &mut self,
+        name: &str,
+        panel: &PanelConfig,
+        window_id: u64,
+        workspace_id: u64,
+        restore: Option<RestoreWindow>,
+    ) -> Result<()> {
+        if !self.workspaces.contains_key(&workspace_id) {
+            bail!("the target workspace no longer exists");
+        }
+
+        self.begin_transition();
+        let mut niri = NiriClient::connect().await?;
+
+        niri.action(Action::MoveWindowToWorkspace {
+            window_id: Some(window_id),
+            reference: WorkspaceReferenceArg::Id(workspace_id),
+            focus: false,
+        })
+        .await?;
+        niri.action(Action::MoveWindowToTiling {
+            id: Some(window_id),
+        })
+        .await?;
+        niri.action(Action::FocusWindow { id: window_id }).await?;
+        match panel.side {
+            Side::Left => niri.action(Action::MoveColumnToFirst {}).await?,
+            Side::Right => niri.action(Action::MoveColumnToLast {}).await?,
+        }
+        niri.action(Action::SetWindowWidth {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(panel.width),
+        })
+        .await?;
+
+        if let Some(main) = &restore
+            && self.windows.contains_key(&main.id)
+        {
+            niri.action(Action::FocusWindow { id: main.id }).await?;
+            niri.action(Action::ExpandColumnToAvailableWidth {}).await?;
+        }
+
+        niri.action(Action::FocusWindow { id: window_id }).await?;
+        niri.action(Action::CenterVisibleColumns {}).await?;
+
+        self.active = Some(ActivePanel {
+            name: name.into(),
+            window_id,
+            workspace_id,
+            restore,
+            auto_hide: panel.auto_hide,
+        });
+        self.pending.remove(name);
+        tracing::info!(panel = name, window_id, workspace_id, "panel opened");
+        Ok(())
+    }
+
+    async fn hide(&mut self) -> Result<String> {
+        let Some(active) = self.active.take() else {
+            if let Some(pending) = self
+                .pending
+                .values_mut()
+                .find(|pending| pending.show_when_ready)
+            {
+                pending.show_when_ready = false;
+                return Ok(format!("{} launch canceled", pending.name));
+            }
+            return Ok("no panel is open".into());
+        };
+
+        self.begin_transition();
+        let result = self.hide_inner(&active).await;
+        if let Err(error) = result {
+            self.active = Some(active);
+            return Err(error);
+        }
+
+        tracing::info!(
+            panel = active.name,
+            window_id = active.window_id,
+            "panel closed"
+        );
+        Ok(format!("panel {} closed", active.name))
+    }
+
+    async fn hide_inner(&self, active: &ActivePanel) -> Result<()> {
+        let panel_had_focus = self
+            .windows
+            .get(&active.window_id)
+            .is_some_and(|window| window.is_focused);
+        let mut niri = NiriClient::connect().await?;
+        niri.action(Action::MoveWindowToWorkspace {
+            window_id: Some(active.window_id),
+            reference: WorkspaceReferenceArg::Name(self.config.general.stash_workspace.clone()),
+            focus: false,
+        })
+        .await?;
+
+        if let Some(main) = &active.restore
+            && self.windows.contains_key(&main.id)
+        {
+            niri.action(Action::SetWindowWidth {
+                id: Some(main.id),
+                change: SizeChange::SetFixed(main.width.round() as i32),
+            })
+            .await?;
+            if panel_had_focus {
+                niri.action(Action::FocusWindow { id: main.id }).await?;
+                niri.action(Action::CenterVisibleColumns {}).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn launch_flatpak(&self, name: &str, panel: &PanelConfig) -> Result<()> {
+        tracing::info!(
+            panel = name,
+            flatpak_id = panel.flatpak_id,
+            "starting Flatpak"
+        );
+        let mut child = Command::new("flatpak")
+            .arg("run")
+            .arg(&panel.flatpak_id)
+            // GUI launchers sometimes leak their private library path into child
+            // processes. Host flatpak must never load those libraries.
+            .env_remove("LD_LIBRARY_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("could not execute `flatpak run {}`", panel.flatpak_id))?;
+        let panel_name = name.to_owned();
+        tokio::spawn(async move {
+            match child.wait().await {
+                Ok(status) if !status.success() => {
+                    tracing::warn!(panel = panel_name, %status, "Flatpak process failed");
+                }
+                Err(error) => {
+                    tracing::warn!(panel = panel_name, %error, "could not wait for the Flatpak process");
+                }
+                _ => {}
+            }
+        });
+        Ok(())
+    }
+
+    async fn reload(&mut self) -> Result<String> {
+        let new_config = Config::load(&self.config_path)?;
+        if let Some(active) = &self.active
+            && !new_config.panels.contains_key(&active.name)
+        {
+            self.hide().await?;
+        }
+        self.pending.clear();
+        self.config = new_config;
+        Ok(format!(
+            "configuration reloaded ({} panels)",
+            self.config.panels.len()
+        ))
+    }
+
+    fn status(&self) -> ControlReply {
+        let stash_id = self.stash_workspace().map(|workspace| workspace.id);
+        let panels = self
+            .config
+            .panels
+            .keys()
+            .map(|name| {
+                let window = self.find_panel_window(name);
+                json!({
+                    "name": name,
+                    "flatpak_id": self.config.panels[name].flatpak_id,
+                    "running": window.is_some(),
+                    "window_id": window.map(|window| window.id),
+                    "parked": stash_id.is_some()
+                        && window.is_some_and(|window| window.workspace_id == stash_id),
+                    "visible": self.active.as_ref().is_some_and(|active| active.name == *name),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        ControlReply::data(json!({
+            "daemon_pid": std::process::id(),
+            "niri_connected": self.niri_connected,
+            "stash_workspace": self.config.general.stash_workspace,
+            "stash_workspace_found": stash_id.is_some(),
+            "active": self.active.as_ref().map(|active| &active.name),
+            "pending": self.pending.values().map(|pending| json!({
+                "name": pending.name,
+                "waiting_ms": pending.launched_at.elapsed().as_millis(),
+                "show_when_ready": pending.show_when_ready,
+            })).collect::<Vec<_>>(),
+            "panels": panels,
+        }))
+    }
+
+    fn ensure_ready(&self) -> Result<()> {
+        if !self.niri_connected || self.workspaces.is_empty() {
+            bail!("niri state is not available yet; try again in a moment");
+        }
+        if self.stash_workspace().is_none() {
+            bail!(
+                "named workspace {:?} does not exist; add it to niri's config.kdl \
+                 as shown in integrations/niri/config.kdl",
+                self.config.general.stash_workspace
+            );
+        }
+        Ok(())
+    }
+
+    fn focused_workspace(&self) -> Option<&Workspace> {
+        self.workspaces
+            .values()
+            .find(|workspace| workspace.is_focused)
+    }
+
+    fn stash_workspace(&self) -> Option<&Workspace> {
+        self.workspaces.values().find(|workspace| {
+            workspace.name.as_deref() == Some(&self.config.general.stash_workspace)
+        })
+    }
+
+    fn focused_restore_window(&self, except: Option<u64>) -> Option<RestoreWindow> {
+        let window = self
+            .windows
+            .values()
+            .find(|window| window.is_focused && Some(window.id) != except)
+            .or_else(|| {
+                let active_window_id = self.focused_workspace()?.active_window_id?;
+                if Some(active_window_id) == except {
+                    return None;
+                }
+                self.windows.get(&active_window_id)
+            })?;
+        Some(RestoreWindow {
+            id: window.id,
+            width: window.layout.tile_size.0,
+        })
+    }
+
+    fn find_panel_window(&self, panel: &str) -> Option<&Window> {
+        self.windows
+            .values()
+            .filter(|window| self.config.panel_matches(panel, window.app_id.as_deref()))
+            .max_by_key(|window| {
+                let timestamp = window.focus_timestamp;
+                (
+                    window.is_focused,
+                    timestamp.map_or(0, |value| value.secs),
+                    timestamp.map_or(0, |value| value.nanos),
+                )
+            })
+    }
+
+    fn begin_transition(&mut self) {
+        self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
+        self.suppress_auto_hide_until = Instant::now() + TRANSITION_GRACE;
+    }
+
+    fn schedule_hide(&mut self, force: bool) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        if !force && !active.auto_hide {
+            return;
+        }
+
+        self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
+        let generation = self.auto_hide_generation;
+        let configured_delay = Duration::from_millis(self.config.general.auto_hide_delay_ms);
+        let transition_delay = self
+            .suppress_auto_hide_until
+            .saturating_duration_since(Instant::now());
+        let delay = configured_delay.max(transition_delay);
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            sleep(delay).await;
+            let _ = tx.send(InternalEvent::AutoHide(generation)).await;
+        });
+    }
+
+    async fn handle_internal(&mut self, event: InternalEvent) {
+        match event {
+            InternalEvent::Niri(event) => {
+                self.niri_connected = true;
+                self.handle_niri_event(event).await;
+            }
+            InternalEvent::NiriDisconnected(error) => {
+                if self.niri_connected {
+                    tracing::warn!(%error, "niri event stream disconnected; reconnecting");
+                }
+                self.niri_connected = false;
+            }
+            InternalEvent::AutoHide(generation) => {
+                if generation != self.auto_hide_generation
+                    || Instant::now() < self.suppress_auto_hide_until
+                {
+                    return;
+                }
+                let Some(active) = &self.active else {
+                    return;
+                };
+                let panel_is_focused = self
+                    .windows
+                    .get(&active.window_id)
+                    .is_some_and(|window| window.is_focused);
+                if !panel_is_focused && let Err(error) = self.hide().await {
+                    tracing::warn!(%error, "failed to hide panel automatically");
+                }
+            }
+        }
+    }
+
+    async fn handle_niri_event(&mut self, event: Event) {
+        let focus_change = match &event {
+            Event::WindowFocusChanged { id } => Some(*id),
+            _ => None,
+        };
+        let workspace_change = match &event {
+            Event::WorkspaceActivated { id, focused } if *focused => Some(*id),
+            _ => None,
+        };
+
+        self.apply_niri_event(event);
+
+        if let Some(active) = &self.active {
+            let panel_is_still_visible = self
+                .windows
+                .get(&active.window_id)
+                .is_some_and(|window| window.workspace_id == Some(active.workspace_id));
+            if !panel_is_still_visible {
+                tracing::info!(panel = active.name, "panel window was closed or moved");
+                self.active = None;
+            }
+        }
+
+        if !self.pending.is_empty()
+            && let Err(error) = self.try_place_pending().await
+        {
+            tracing::warn!(%error, "failed to open panel waiting for its window");
+        }
+
+        if let Some(focused_id) = focus_change {
+            let Some(active) = &self.active else {
+                return;
+            };
+            if focused_id == Some(active.window_id) {
+                self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
+            } else if focused_id.is_some() || self.config.general.hide_on_null_focus {
+                self.schedule_hide(false);
+            }
+        }
+
+        if let Some(workspace_id) = workspace_change
+            && self.config.general.hide_on_workspace_change
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.workspace_id != workspace_id)
+        {
+            self.schedule_hide(true);
+        }
+    }
+
+    async fn try_place_pending(&mut self) -> Result<()> {
+        let ready = self.pending.iter().find_map(|(name, pending)| {
+            self.find_panel_window(name)
+                .map(|window| (name.clone(), pending.clone(), window.id))
+        });
+        let Some((name, pending, window_id)) = ready else {
+            return Ok(());
+        };
+        if pending.show_when_ready {
+            if self.active.is_some() {
+                self.hide().await?;
+            }
+            self.place_panel(
+                &pending.name,
+                &pending.config,
+                window_id,
+                pending.workspace_id,
+                pending.restore,
+            )
+            .await
+        } else {
+            let mut niri = NiriClient::connect().await?;
+            niri.action(Action::MoveWindowToWorkspace {
+                window_id: Some(window_id),
+                reference: WorkspaceReferenceArg::Name(self.config.general.stash_workspace.clone()),
+                focus: false,
+            })
+            .await?;
+            self.pending.remove(&name);
+            Ok(())
+        }
+    }
+
+    fn apply_niri_event(&mut self, event: Event) {
+        match event {
+            Event::WorkspacesChanged { workspaces } => {
+                self.workspaces = workspaces
+                    .into_iter()
+                    .map(|workspace| (workspace.id, workspace))
+                    .collect();
+            }
+            Event::WorkspaceUrgencyChanged { id, urgent } => {
+                if let Some(workspace) = self.workspaces.get_mut(&id) {
+                    workspace.is_urgent = urgent;
+                }
+            }
+            Event::WorkspaceActivated { id, focused } => {
+                let output = self
+                    .workspaces
+                    .get(&id)
+                    .and_then(|workspace| workspace.output.clone());
+                for workspace in self.workspaces.values_mut() {
+                    if focused {
+                        workspace.is_focused = false;
+                    }
+                    if workspace.output == output {
+                        workspace.is_active = false;
+                    }
+                }
+                if let Some(workspace) = self.workspaces.get_mut(&id) {
+                    workspace.is_active = true;
+                    if focused {
+                        workspace.is_focused = true;
+                    }
+                }
+            }
+            Event::WorkspaceActiveWindowChanged {
+                workspace_id,
+                active_window_id,
+            } => {
+                if let Some(workspace) = self.workspaces.get_mut(&workspace_id) {
+                    workspace.active_window_id = active_window_id;
+                }
+            }
+            Event::WindowsChanged { windows } => {
+                self.windows = windows
+                    .into_iter()
+                    .map(|window| (window.id, window))
+                    .collect();
+            }
+            Event::WindowOpenedOrChanged { window } => {
+                if window.is_focused {
+                    for other in self.windows.values_mut() {
+                        other.is_focused = false;
+                    }
+                }
+                self.windows.insert(window.id, window);
+            }
+            Event::WindowClosed { id } => {
+                self.windows.remove(&id);
+            }
+            Event::WindowFocusChanged { id } => {
+                for window in self.windows.values_mut() {
+                    window.is_focused = Some(window.id) == id;
+                }
+            }
+            Event::WindowFocusTimestampChanged {
+                id,
+                focus_timestamp,
+            } => {
+                if let Some(window) = self.windows.get_mut(&id) {
+                    window.focus_timestamp = focus_timestamp;
+                }
+            }
+            Event::WindowUrgencyChanged { id, urgent } => {
+                if let Some(window) = self.windows.get_mut(&id) {
+                    window.is_urgent = urgent;
+                }
+            }
+            Event::WindowLayoutsChanged { changes } => {
+                for (id, layout) in changes {
+                    if let Some(window) = self.windows.get_mut(&id) {
+                        window.layout = layout;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub async fn run(config_path: PathBuf) -> Result<()> {
+    let config = Config::load_or_create(&config_path)?;
+    let socket_path = protocol::socket_path()?;
+    let listener = bind_control_socket(&socket_path).await?;
+    let _socket_guard = SocketGuard(socket_path.clone());
+
+    let (internal_tx, mut internal_rx) = mpsc::channel(128);
+    spawn_niri_event_source(internal_tx.clone());
+    let mut state = State::new(config, config_path, internal_tx);
+
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    tracing::info!(socket = %socket_path.display(), "daemon ready");
+    loop {
+        tokio::select! {
+            accept = listener.accept() => {
+                match accept {
+                    Ok((stream, _)) => serve_client(stream, &mut state).await,
+                    Err(error) => tracing::warn!(%error, "failed to accept client"),
+                }
+            }
+            Some(event) = internal_rx.recv() => state.handle_internal(event).await,
+            result = tokio::signal::ctrl_c() => {
+                result?;
+                break;
+            }
+            _ = terminate.recv() => break,
+        }
+    }
+    tracing::info!("daemon stopped");
+    Ok(())
+}
+
+async fn bind_control_socket(path: &Path) -> Result<UnixListener> {
+    if path.exists() {
+        if UnixStream::connect(path).await.is_ok() {
+            bail!("a daemon is already using {}", path.display());
+        }
+        std::fs::remove_file(path)
+            .with_context(|| format!("could not remove stale socket {}", path.display()))?;
+    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("could not create {}", path.display()))?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+async fn serve_client(stream: UnixStream, state: &mut State) {
+    if let Err(error) = serve_client_inner(stream, state).await {
+        tracing::warn!(%error, "invalid control request");
+    }
+}
+
+async fn serve_client_inner(stream: UnixStream, state: &mut State) -> Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    let count = timeout(CLIENT_READ_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .context("timed out while reading from client")??;
+    if count == 0 {
+        bail!("client closed the connection without sending a command");
+    }
+    let command: ControlCommand = serde_json::from_str(&line).context("invalid JSON command")?;
+    let reply = state.handle_command(command).await;
+    let mut payload = serde_json::to_vec(&reply)?;
+    payload.push(b'\n');
+    writer.write_all(&payload).await?;
+    Ok(())
+}
+
+fn spawn_niri_event_source(tx: mpsc::Sender<InternalEvent>) {
+    tokio::spawn(async move {
+        loop {
+            match EventStream::connect().await {
+                Ok(mut stream) => loop {
+                    match stream.next().await {
+                        Ok(Some(event)) => {
+                            if tx.send(InternalEvent::Niri(event)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = tx
+                                .send(InternalEvent::NiriDisconnected(
+                                    "niri closed the event stream".into(),
+                                ))
+                                .await;
+                            break;
+                        }
+                        Err(error) => {
+                            let _ = tx
+                                .send(InternalEvent::NiriDisconnected(format!("{error:#}")))
+                                .await;
+                            break;
+                        }
+                    }
+                },
+                Err(error) => {
+                    if tx
+                        .send(InternalEvent::NiriDisconnected(format!("{error:#}")))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
+struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}

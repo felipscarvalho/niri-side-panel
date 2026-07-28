@@ -1,0 +1,197 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+pub const EXAMPLE_CONFIG: &str = r#"# niri-side-panel
+# Both applications below are launched as Flatpaks.
+
+[general]
+stash_workspace = "__sidepanel"
+auto_hide_delay_ms = 180
+hide_on_null_focus = true
+hide_on_workspace_change = true
+
+[panels.ticktick]
+flatpak_id = "com.ticktick.TickTick"
+app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
+width = 0.34
+side = "right"
+auto_hide = true
+
+[panels.obsidian]
+flatpak_id = "md.obsidian.Obsidian"
+app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
+width = 0.40
+side = "right"
+auto_hide = true
+"#;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub general: GeneralConfig,
+    pub panels: BTreeMap<String, PanelConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeneralConfig {
+    pub stash_workspace: String,
+    pub auto_hide_delay_ms: u64,
+    pub hide_on_null_focus: bool,
+    pub hide_on_workspace_change: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            stash_workspace: "__sidepanel".into(),
+            auto_hide_delay_ms: 180,
+            hide_on_null_focus: true,
+            hide_on_workspace_change: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelConfig {
+    pub flatpak_id: String,
+    pub app_id: String,
+    #[serde(default = "default_width")]
+    pub width: f64,
+    #[serde(default)]
+    pub side: Side,
+    #[serde(default = "default_true")]
+    pub auto_hide: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    #[default]
+    Right,
+}
+
+fn default_width() -> f64 {
+    0.36
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "could not read {}; copy config/config.toml to this path",
+                path.display()
+            )
+        })?;
+        let config: Self = toml::from_str(&contents)
+            .with_context(|| format!("invalid TOML configuration at {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            let parent = path
+                .parent()
+                .context("the configuration path has no parent directory")?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("could not create directory {}", parent.display()))?;
+            std::fs::write(path, EXAMPLE_CONFIG).with_context(|| {
+                format!(
+                    "could not create the initial configuration at {}",
+                    path.display()
+                )
+            })?;
+            tracing::info!(path = %path.display(), "initial configuration created");
+        }
+        Self::load(path)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.general.stash_workspace.trim().is_empty() {
+            bail!("general.stash_workspace cannot be empty");
+        }
+        if self.general.auto_hide_delay_ms > 5_000 {
+            bail!("general.auto_hide_delay_ms must be between 0 and 5000");
+        }
+        if self.panels.is_empty() {
+            bail!("configure at least one [panels.<name>] entry");
+        }
+
+        for (name, panel) in &self.panels {
+            if name.trim().is_empty() {
+                bail!("panel names cannot be empty");
+            }
+            if panel.flatpak_id.trim().is_empty() {
+                bail!("panels.{name}.flatpak_id cannot be empty");
+            }
+            Regex::new(&panel.app_id).with_context(|| {
+                format!("panels.{name}.app_id is not a valid regular expression")
+            })?;
+            if !(0.15..=0.80).contains(&panel.width) {
+                bail!("panels.{name}.width must be between 0.15 and 0.80");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn panel_matches(&self, panel: &str, app_id: Option<&str>) -> bool {
+        let Some(app_id) = app_id else {
+            return false;
+        };
+        self.panels
+            .get(panel)
+            .and_then(|config| Regex::new(&config.app_id).ok())
+            .is_some_and(|regex| regex.is_match(app_id))
+    }
+}
+
+pub fn default_config_path() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
+        return Ok(PathBuf::from(path)
+            .join("niri-side-panel")
+            .join("config.toml"));
+    }
+    let home = env::var_os("HOME")
+        .context("neither XDG_CONFIG_HOME nor HOME is set; use --config <path>")?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("niri-side-panel")
+        .join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_is_valid() {
+        let config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        config.validate().unwrap();
+        assert!(config.panel_matches("ticktick", Some("ticktick")));
+        assert!(config.panel_matches("ticktick", Some("com.ticktick.TickTick")));
+        assert!(config.panel_matches("obsidian", Some("Obsidian")));
+        assert!(config.panel_matches("obsidian", Some("md.obsidian.Obsidian")));
+        assert!(!config.panel_matches("ticktick", Some("obsidian")));
+    }
+
+    #[test]
+    fn rejects_bad_width() {
+        let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        config.panels.get_mut("ticktick").unwrap().width = 0.95;
+        assert!(config.validate().is_err());
+    }
+}

@@ -1,0 +1,28 @@
+// Merge these entries into ~/.config/niri/config.kdl.
+//
+// A named workspace stays alive while empty and gives the daemon a predictable
+// place to park the real application windows. Add `open-on-output "eDP-1"`
+// inside it if you want to pin the parking workspace to one output.
+workspace "__sidepanel"
+
+// Prevent a newly launched panel application from flashing over the workspace
+// in use while the daemon waits for its window.
+window-rule {
+    match app-id=r#"(?i)^ticktick$"#
+    match app-id=r#"(?i)^com\.ticktick\.TickTick$"#
+    match app-id=r#"(?i)^obsidian$"#
+    match app-id=r#"(?i)^md\.obsidian\.Obsidian$"#
+
+    open-on-workspace "__sidepanel"
+    open-focused false
+    open-floating false
+}
+
+// Use this when not starting the daemon with a systemd user service.
+spawn-at-startup "niri-side-panel" "daemon"
+
+binds {
+    Mod+Shift+T { spawn "niri-side-panel" "toggle" "ticktick"; }
+    Mod+Shift+O { spawn "niri-side-panel" "toggle" "obsidian"; }
+    Mod+Shift+Escape { spawn "niri-side-panel" "hide"; }
+}

@@ -1,0 +1,21 @@
+# TickTick and Obsidian are installed as Flatpaks.
+
+[general]
+stash_workspace = "__sidepanel"
+auto_hide_delay_ms = 180
+hide_on_null_focus = true
+hide_on_workspace_change = true
+
+[panels.ticktick]
+flatpak_id = "com.ticktick.TickTick"
+app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
+width = 0.34
+side = "right"
+auto_hide = true
+
+[panels.obsidian]
+flatpak_id = "md.obsidian.Obsidian"
+app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
+width = 0.40
+side = "right"
+auto_hide = true

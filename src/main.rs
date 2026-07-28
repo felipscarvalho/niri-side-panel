@@ -1,0 +1,182 @@
+mod config;
+mod daemon;
+mod niri;
+mod protocol;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{ArgAction, Parser, Subcommand};
+use config::Side;
+use protocol::{ControlCommand, ControlReply};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "niri-side-panel",
+    version,
+    about = "Scratchpad-like side panels made from real niri windows"
+)]
+struct Cli {
+    /// Configuration file (defaults to $XDG_CONFIG_HOME/niri-side-panel/config.toml).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Print machine-readable JSON.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the background service.
+    Daemon,
+    /// Show a panel, or hide it when it is already visible.
+    Toggle {
+        panel: String,
+        /// Override the configured width (fraction of the work area).
+        #[arg(long)]
+        width: Option<f64>,
+        /// Override the configured side.
+        #[arg(long)]
+        side: Option<Side>,
+        /// Override automatic hiding for this opening.
+        #[arg(long, action = ArgAction::Set)]
+        auto_hide: Option<bool>,
+    },
+    /// Show and focus a panel.
+    Show {
+        panel: String,
+        /// Override the configured width (fraction of the work area).
+        #[arg(long)]
+        width: Option<f64>,
+        /// Override the configured side.
+        #[arg(long)]
+        side: Option<Side>,
+        /// Override automatic hiding for this opening.
+        #[arg(long, action = ArgAction::Set)]
+        auto_hide: Option<bool>,
+    },
+    /// Hide the visible panel.
+    Hide,
+    /// Show daemon and panel state.
+    Status,
+    /// Reload the daemon configuration.
+    Reload,
+    /// Validate the configuration without starting the daemon.
+    ValidateConfig,
+    /// Print the built-in configuration.
+    PrintExampleConfig,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let config_path = cli.config.unwrap_or(config::default_config_path()?);
+
+    match cli.command {
+        Command::Daemon => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new("niri_side_panel=info")),
+                )
+                .with_target(false)
+                .init();
+            daemon::run(config_path).await
+        }
+        Command::PrintExampleConfig => {
+            print!("{}", config::EXAMPLE_CONFIG);
+            Ok(())
+        }
+        Command::ValidateConfig => {
+            let config = config::Config::load(&config_path)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "path": config_path,
+                        "panels": config.panels.keys().collect::<Vec<_>>(),
+                    })
+                );
+            } else {
+                println!(
+                    "Valid configuration: {} ({} panels)",
+                    config_path.display(),
+                    config.panels.len()
+                );
+            }
+            Ok(())
+        }
+        command => {
+            let command = match command {
+                Command::Toggle {
+                    panel,
+                    width,
+                    side,
+                    auto_hide,
+                } => ControlCommand::Toggle {
+                    panel,
+                    width,
+                    side,
+                    auto_hide,
+                },
+                Command::Show {
+                    panel,
+                    width,
+                    side,
+                    auto_hide,
+                } => ControlCommand::Show {
+                    panel,
+                    width,
+                    side,
+                    auto_hide,
+                },
+                Command::Hide => ControlCommand::Hide,
+                Command::Status => ControlCommand::Status,
+                Command::Reload => ControlCommand::Reload,
+                Command::Daemon | Command::ValidateConfig | Command::PrintExampleConfig => {
+                    unreachable!()
+                }
+            };
+
+            let reply = protocol::send(command).await.with_context(|| {
+                "could not communicate with the daemon; start `niri-side-panel daemon` \
+                 or enable the systemd user service"
+            })?;
+            print_reply(reply, cli.json)
+        }
+    }
+}
+
+fn print_reply(reply: ControlReply, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reply)?);
+    } else if reply.ok {
+        if let Some(message) = reply.message {
+            println!("{message}");
+        }
+        if let Some(data) = reply.data {
+            println!("{}", serde_json::to_string_pretty(&data)?);
+        }
+    } else {
+        anyhow::bail!(
+            "{}",
+            reply
+                .message
+                .unwrap_or_else(|| "the daemon rejected the command".into())
+        );
+    }
+    Ok(())
+}

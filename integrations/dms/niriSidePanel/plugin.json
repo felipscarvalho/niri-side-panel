@@ -1,0 +1,22 @@
+{
+  "id": "niriSidePanel",
+  "name": "Niri Side Panels",
+  "description": "Open TickTick and Obsidian as tiled side panels",
+  "version": "0.1.0",
+  "author": "niri-side-panel",
+  "type": "widget",
+  "capabilities": [
+    "dankbar-widget",
+    "application-launcher",
+    "niri-integration"
+  ],
+  "component": "./NiriSidePanelWidget.qml",
+  "settings": "./NiriSidePanelSettings.qml",
+  "icon": "view_sidebar",
+  "requires_dms": ">=1.5.0",
+  "permissions": [
+    "process",
+    "settings_read",
+    "settings_write"
+  ]
+}
