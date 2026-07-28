@@ -5,9 +5,10 @@ TickTick ou Obsidian aparece como um painel floating ancorado à direita ou à
 esquerda do workspace atual, sem redimensionar as janelas tiled.
 
 Ao fechar o painel, a aplicação permanece no último workspace, mas vira a
-última coluna tiled à direita, sem foco. Clicar em outra janela, no
-desktop ou mudar de workspace também fecha o painel quando `auto_hide` está
-habilitado.
+última coluna tiled à direita, sem foco. O estado aberto/fechado é independente
+por output: clicar em uma janela de outra tela não fecha o painel. Clicar em
+outra janela na mesma tela, no desktop daquela tela ou mudar seu workspace fecha
+o painel quando `auto_hide` está habilitado.
 
 ## Como funciona
 
@@ -17,7 +18,7 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 1. acompanha workspaces, janelas e foco pelo `event-stream`;
 2. localiza a janela pelo `app_id`;
 3. inicia o Flatpak quando a aplicação ainda não está aberta;
-4. move a janela para o workspace focado;
+4. move a janela para o workspace ativo do output solicitado;
 5. transforma-a em floating, aplica largura e altura e a ancora na borda;
 6. ao fechar, transforma o painel na última coluna tiled à direita e restaura
    imediatamente o foco anterior, sem deixar a viewport no painel.
@@ -117,7 +118,9 @@ dms restart
 ```
 
 Abra as configurações do DMS, habilite **Niri Side Panels** e adicione o widget
-à DankBar. O popout oferece botões para TickTick e Obsidian.
+à DankBar. O popout oferece botões para TickTick e Obsidian. Cada instância do
+widget usa o nome da sua própria tela e controla somente o painel daquele
+output.
 
 As configurações do plugin no DMS controlam:
 
@@ -144,6 +147,20 @@ niri-side-panel status
 niri-side-panel --json status
 niri-side-panel reload
 ```
+
+Sem `--output`, os comandos usam a tela focada. Para controlar uma tela
+específica — inclusive sem mover o foco até ela — use o nome informado pelo
+niri:
+
+```sh
+niri msg outputs
+niri-side-panel --output HDMI-A-1 toggle obsidian
+niri-side-panel --output HDMI-A-1 hide
+niri-side-panel --output HDMI-A-1 --json status
+```
+
+O status JSON mantém `active` para o output selecionado e também expõe
+`active_by_output` com todos os painéis visíveis.
 
 Também é possível sobrescrever propriedades por chamada:
 
@@ -241,5 +258,8 @@ antes de ser estacionado. Use `0` para desabilitar a animação.
   inteira visível.
 - O matcher escolhe a janela mais recentemente usada quando uma aplicação
   possui várias janelas com o mesmo `app_id`.
+- TickTick e Obsidian podem ficar abertos ao mesmo tempo em outputs diferentes.
+  Uma mesma janela não pode existir simultaneamente em duas telas; chamar o
+  mesmo painel em outro output move-o para a nova tela.
 - Uma atualização futura do protocolo IPC do niri pode exigir atualizar a
   versão fixada da crate `niri-ipc`.

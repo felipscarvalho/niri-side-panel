@@ -153,6 +153,7 @@ fn close_slide_action(window_id: u64, side: Side) -> Action {
 #[derive(Debug, Clone)]
 struct ActivePanel {
     name: String,
+    output_name: String,
     window_id: u64,
     workspace_id: u64,
     restore_window_id: Option<u64>,
@@ -165,6 +166,7 @@ struct ActivePanel {
 #[derive(Debug, Clone)]
 struct PendingPanel {
     name: String,
+    output_name: String,
     config: PanelConfig,
     workspace_id: u64,
     workspace_height: Option<i32>,
@@ -191,7 +193,16 @@ enum HideTrigger {
 enum InternalEvent {
     Niri(Event),
     NiriDisconnected(String),
-    AutoHide(u64),
+    AutoHide {
+        output_name: String,
+        generation: u64,
+        require_focused_output: bool,
+    },
+}
+
+struct OutputTransition {
+    suppress_auto_hide_until: Instant,
+    auto_hide_generation: u64,
 }
 
 struct State {
@@ -199,12 +210,11 @@ struct State {
     config_path: PathBuf,
     windows: HashMap<u64, Window>,
     workspaces: HashMap<u64, Workspace>,
-    active: Option<ActivePanel>,
+    active: HashMap<String, ActivePanel>,
     pending: HashMap<String, PendingPanel>,
     parking_in_flight: HashMap<u64, Instant>,
     niri_connected: bool,
-    suppress_auto_hide_until: Instant,
-    auto_hide_generation: u64,
+    transitions: HashMap<String, OutputTransition>,
     internal_tx: mpsc::Sender<InternalEvent>,
 }
 
@@ -215,12 +225,11 @@ impl State {
             config_path,
             windows: HashMap::new(),
             workspaces: HashMap::new(),
-            active: None,
+            active: HashMap::new(),
             pending: HashMap::new(),
             parking_in_flight: HashMap::new(),
             niri_connected: false,
-            suppress_auto_hide_until: Instant::now(),
-            auto_hide_generation: 0,
+            transitions: HashMap::new(),
             internal_tx,
         }
     }
@@ -229,6 +238,7 @@ impl State {
         let result = match command {
             ControlCommand::Toggle {
                 panel,
+                output,
                 width,
                 height,
                 margin,
@@ -244,10 +254,11 @@ impl State {
                     auto_hide,
                     close_animation_ms,
                 };
-                self.toggle(&panel, overrides).await
+                self.toggle(&panel, overrides, output.as_deref()).await
             }
             ControlCommand::Show {
                 panel,
+                output,
                 width,
                 height,
                 margin,
@@ -263,10 +274,12 @@ impl State {
                     auto_hide,
                     close_animation_ms,
                 };
-                self.show(&panel, overrides).await
+                self.show(&panel, overrides, output.as_deref()).await
             }
-            ControlCommand::Hide => self.hide(HideTrigger::Explicit).await,
-            ControlCommand::Status => return self.status(),
+            ControlCommand::Hide { output } => {
+                self.hide(output.as_deref(), HideTrigger::Explicit).await
+            }
+            ControlCommand::Status { output } => return self.status(output.as_deref()),
             ControlCommand::Reload => self.reload().await,
         };
 
@@ -279,24 +292,40 @@ impl State {
         }
     }
 
-    async fn toggle(&mut self, panel: &str, overrides: PanelOverrides) -> Result<String> {
+    async fn toggle(
+        &mut self,
+        panel: &str,
+        overrides: PanelOverrides,
+        requested_output: Option<&str>,
+    ) -> Result<String> {
+        self.ensure_ready()?;
+        let output_name = self.target_output_name(requested_output)?;
         if self
             .active
-            .as_ref()
+            .get(&output_name)
             .is_some_and(|active| active.name == panel)
         {
-            return self.hide(HideTrigger::Explicit).await;
+            return self.hide_output(&output_name, HideTrigger::Explicit).await;
         }
-        if let Some(pending) = self.pending.get_mut(panel) {
+        if let Some(pending) = self.pending.get_mut(panel)
+            && pending.output_name == output_name
+            && pending.show_when_ready
+        {
             pending.show_when_ready = false;
             return Ok(format!(
-                "{panel} launch canceled; the application will be parked on the current workspace"
+                "{panel} launch canceled; the application will be parked on {}",
+                pending.output_name
             ));
         }
-        self.show(panel, overrides).await
+        self.show(panel, overrides, Some(&output_name)).await
     }
 
-    async fn show(&mut self, panel: &str, overrides: PanelOverrides) -> Result<String> {
+    async fn show(
+        &mut self,
+        panel: &str,
+        overrides: PanelOverrides,
+        requested_output: Option<&str>,
+    ) -> Result<String> {
         let mut panel_config = self
             .config
             .panels
@@ -335,7 +364,16 @@ impl State {
         }
         self.ensure_ready()?;
 
-        if let Some(active) = &self.active
+        let target_workspace = self
+            .target_workspace(requested_output)
+            .context("niri did not report an active workspace for the requested output")?;
+        let workspace_id = target_workspace.id;
+        let output_name = target_workspace
+            .output
+            .clone()
+            .context("the target workspace has no output")?;
+
+        if let Some(active) = self.active.get(&output_name)
             && active.name == panel
         {
             let window_id = active.window_id;
@@ -344,21 +382,29 @@ impl State {
             return Ok(format!("panel {panel} was already open"));
         }
 
-        let workspace_id = self
-            .focused_workspace()
-            .map(|workspace| workspace.id)
-            .context("niri did not report a focused workspace")?;
         let workspace_height = self.workspace_tiled_height(workspace_id);
         let restore_window_id = self.regular_tiled_window_id(
             workspace_id,
-            self.active.as_ref().map(|active| active.window_id),
+            self.active.get(&output_name).map(|active| active.window_id),
         );
 
-        for pending in self.pending.values_mut() {
+        for pending in self
+            .pending
+            .values_mut()
+            .filter(|pending| pending.output_name == output_name && pending.name != panel)
+        {
             pending.show_when_ready = false;
         }
-        if self.active.is_some() {
-            self.hide(HideTrigger::Explicit).await?;
+
+        if self.active.contains_key(&output_name) {
+            self.hide_output(&output_name, HideTrigger::Explicit)
+                .await?;
+        }
+        if let Some(previous_output) = self.active.iter().find_map(|(output, active)| {
+            (active.name == panel && output != &output_name).then(|| output.clone())
+        }) {
+            self.hide_output(&previous_output, HideTrigger::Explicit)
+                .await?;
         }
 
         if let Some(window) = self.find_panel_window(panel).cloned() {
@@ -378,6 +424,7 @@ impl State {
         if let Some(pending) = self.pending.get_mut(panel) {
             pending.config = panel_config;
             pending.workspace_id = workspace_id;
+            pending.output_name = output_name;
             pending.workspace_height = workspace_height;
             pending.restore_window_id = restore_window_id;
             pending.show_when_ready = true;
@@ -387,6 +434,7 @@ impl State {
                 panel.into(),
                 PendingPanel {
                     name: panel.into(),
+                    output_name,
                     config: panel_config,
                     workspace_id,
                     workspace_height,
@@ -410,54 +458,78 @@ impl State {
         workspace_height: Option<i32>,
         restore_window_id: Option<u64>,
     ) -> Result<()> {
-        if !self.workspaces.contains_key(&workspace_id) {
-            bail!("the target workspace no longer exists");
-        }
+        let output_name = self
+            .workspaces
+            .get(&workspace_id)
+            .context("the target workspace no longer exists")?
+            .output
+            .clone()
+            .context("the target workspace has no output")?;
 
-        self.begin_transition();
+        self.begin_transition(&output_name);
         let mut niri = NiriClient::connect().await?;
         for action in show_actions(panel, window_id, workspace_id, workspace_height) {
             niri.action(action).await?;
         }
 
-        self.active = Some(ActivePanel {
-            name: name.into(),
-            window_id,
-            workspace_id,
-            restore_window_id,
-            auto_hide: panel.auto_hide,
-            close_animation_ms: panel.close_animation_ms,
-            side: panel.side,
-            margin: panel.margin,
-        });
+        self.active.insert(
+            output_name.clone(),
+            ActivePanel {
+                name: name.into(),
+                output_name: output_name.clone(),
+                window_id,
+                workspace_id,
+                restore_window_id,
+                auto_hide: panel.auto_hide,
+                close_animation_ms: panel.close_animation_ms,
+                side: panel.side,
+                margin: panel.margin,
+            },
+        );
         self.parking_in_flight.remove(&window_id);
         self.pending.remove(name);
-        tracing::info!(panel = name, window_id, workspace_id, "panel opened");
+        tracing::info!(
+            panel = name,
+            output = output_name,
+            window_id,
+            workspace_id,
+            "panel opened"
+        );
         Ok(())
     }
 
-    async fn hide(&mut self, trigger: HideTrigger) -> Result<String> {
-        let Some(active) = self.active.take() else {
+    async fn hide(
+        &mut self,
+        requested_output: Option<&str>,
+        trigger: HideTrigger,
+    ) -> Result<String> {
+        let output_name = self.target_output_name(requested_output)?;
+        self.hide_output(&output_name, trigger).await
+    }
+
+    async fn hide_output(&mut self, output_name: &str, trigger: HideTrigger) -> Result<String> {
+        let Some(active) = self.active.remove(output_name) else {
             if let Some(pending) = self
                 .pending
                 .values_mut()
-                .find(|pending| pending.show_when_ready)
+                .find(|pending| pending.output_name == output_name && pending.show_when_ready)
             {
                 pending.show_when_ready = false;
                 return Ok(format!("{} launch canceled", pending.name));
             }
-            return Ok("no panel is open".into());
+            return Ok(format!("no panel is open on {output_name}"));
         };
 
-        self.begin_transition();
+        self.begin_transition(output_name);
         let result = self.hide_inner(&active, trigger).await;
         if let Err(error) = result {
-            self.active = Some(active);
+            self.active.insert(output_name.into(), active);
             return Err(error);
         }
 
         tracing::info!(
             panel = active.name,
+            output = output_name,
             window_id = active.window_id,
             "panel closed"
         );
@@ -611,10 +683,14 @@ impl State {
 
     async fn reload(&mut self) -> Result<String> {
         let new_config = Config::load(&self.config_path)?;
-        if let Some(active) = &self.active
-            && !new_config.panels.contains_key(&active.name)
-        {
-            self.hide(HideTrigger::Explicit).await?;
+        let removed_outputs = self
+            .active
+            .iter()
+            .filter(|(_, active)| !new_config.panels.contains_key(&active.name))
+            .map(|(output, _)| output.clone())
+            .collect::<Vec<_>>();
+        for output in removed_outputs {
+            self.hide_output(&output, HideTrigger::Explicit).await?;
         }
         self.pending.clear();
         self.config = new_config;
@@ -624,13 +700,23 @@ impl State {
         ))
     }
 
-    fn status(&self) -> ControlReply {
+    fn status(&self, requested_output: Option<&str>) -> ControlReply {
+        let selected_output = requested_output.map(str::to_owned).or_else(|| {
+            self.focused_workspace()
+                .and_then(|workspace| workspace.output.clone())
+        });
+        let active_by_output = self
+            .active
+            .iter()
+            .map(|(output, active)| (output.clone(), active.name.clone()))
+            .collect::<HashMap<_, _>>();
         let panels = self
             .config
             .panels
             .keys()
             .map(|name| {
                 let window = self.find_panel_window(name);
+                let active = self.active.values().find(|active| active.name == *name);
                 json!({
                     "name": name,
                     "flatpak_id": self.config.panels[name].flatpak_id,
@@ -640,8 +726,9 @@ impl State {
                     "is_floating": window.map(|window| window.is_floating),
                     "parked": window.is_some()
                         && !self.pending.contains_key(name)
-                        && !self.active.as_ref().is_some_and(|active| active.name == *name),
-                    "visible": self.active.as_ref().is_some_and(|active| active.name == *name),
+                        && active.is_none(),
+                    "visible": active.is_some(),
+                    "output": active.map(|active| &active.output_name),
                 })
             })
             .collect::<Vec<_>>();
@@ -650,9 +737,15 @@ impl State {
             "daemon_pid": std::process::id(),
             "niri_connected": self.niri_connected,
             "storage_mode": "last_workspace_tiled",
-            "active": self.active.as_ref().map(|active| &active.name),
+            "output": selected_output,
+            "active": selected_output
+                .as_ref()
+                .and_then(|output| self.active.get(output))
+                .map(|active| &active.name),
+            "active_by_output": active_by_output,
             "pending": self.pending.values().map(|pending| json!({
                 "name": pending.name,
+                "output": pending.output_name,
                 "waiting_ms": pending.launched_at.elapsed().as_millis(),
                 "show_when_ready": pending.show_when_ready,
             })).collect::<Vec<_>>(),
@@ -671,6 +764,32 @@ impl State {
         self.workspaces
             .values()
             .find(|workspace| workspace.is_focused)
+    }
+
+    fn target_workspace(&self, requested_output: Option<&str>) -> Option<&Workspace> {
+        match requested_output {
+            Some(output) => self.workspaces.values().find(|workspace| {
+                workspace.output.as_deref() == Some(output) && workspace.is_active
+            }),
+            None => self.focused_workspace(),
+        }
+    }
+
+    fn target_output_name(&self, requested_output: Option<&str>) -> Result<String> {
+        if let Some(output) = requested_output {
+            if self
+                .workspaces
+                .values()
+                .any(|workspace| workspace.output.as_deref() == Some(output))
+            {
+                return Ok(output.to_owned());
+            }
+            bail!("niri did not report an output named {output}");
+        }
+
+        self.focused_workspace()
+            .and_then(|workspace| workspace.output.clone())
+            .context("niri did not report a focused output")
     }
 
     fn find_panel_window(&self, panel: &str) -> Option<&Window> {
@@ -866,8 +985,8 @@ impl State {
                 let name = self.panel_name_for_window(window)?;
                 let is_active = self
                     .active
-                    .as_ref()
-                    .is_some_and(|active| active.window_id == window.id);
+                    .values()
+                    .any(|active| active.window_id == window.id);
                 let is_pending = self.pending.contains_key(name);
                 let is_already_parking = self.parking_in_flight.contains_key(&window.id);
                 let is_in_legacy_stash = window
@@ -935,8 +1054,8 @@ impl State {
             || !self.is_configured_panel_window(window)
             || self
                 .active
-                .as_ref()
-                .is_some_and(|active| active.window_id == focused_id)
+                .values()
+                .any(|active| active.window_id == focused_id)
         {
             return Ok(false);
         }
@@ -958,32 +1077,53 @@ impl State {
         Ok(true)
     }
 
-    fn begin_transition(&mut self) {
-        self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
-        self.suppress_auto_hide_until = Instant::now() + TRANSITION_GRACE;
+    fn transition_mut(&mut self, output_name: &str) -> &mut OutputTransition {
+        self.transitions
+            .entry(output_name.into())
+            .or_insert(OutputTransition {
+                suppress_auto_hide_until: Instant::now(),
+                auto_hide_generation: 0,
+            })
     }
 
-    fn active_panel_should_clear(&self, closed_window: Option<u64>) -> bool {
-        let Some(active) = &self.active else {
-            return false;
-        };
-        if closed_window == Some(active.window_id) {
-            return true;
-        }
-        if Instant::now() < self.suppress_auto_hide_until {
-            return false;
-        }
-        !self
-            .windows
-            .get(&active.window_id)
-            .is_some_and(|window| window.workspace_id == Some(active.workspace_id))
+    fn begin_transition(&mut self, output_name: &str) {
+        let transition = self.transition_mut(output_name);
+        transition.auto_hide_generation = transition.auto_hide_generation.wrapping_add(1);
+        transition.suppress_auto_hide_until = Instant::now() + TRANSITION_GRACE;
+    }
+
+    fn active_outputs_to_clear(&self, closed_window: Option<u64>) -> Vec<String> {
+        self.active
+            .iter()
+            .filter_map(|(output, active)| {
+                if closed_window == Some(active.window_id) {
+                    return Some(output.clone());
+                }
+                if self
+                    .transitions
+                    .get(output)
+                    .is_some_and(|transition| Instant::now() < transition.suppress_auto_hide_until)
+                {
+                    return None;
+                }
+                (!self
+                    .windows
+                    .get(&active.window_id)
+                    .is_some_and(|window| window.workspace_id == Some(active.workspace_id)))
+                .then(|| output.clone())
+            })
+            .collect()
     }
 
     async fn correct_active_panel_position(&self, changed_window: Option<u64>) -> Result<()> {
-        let Some(active) = &self.active else {
+        let Some(active) = self
+            .active
+            .values()
+            .find(|active| Some(active.window_id) == changed_window)
+        else {
             return Ok(());
         };
-        if changed_window != Some(active.window_id) || active.side != Side::Right {
+        if active.side != Side::Right {
             return Ok(());
         }
         let Some(window) = self.windows.get(&active.window_id) else {
@@ -1031,25 +1171,33 @@ impl State {
         Ok(())
     }
 
-    fn schedule_hide(&mut self, force: bool) {
-        let Some(active) = self.active.as_ref() else {
+    fn schedule_hide(&mut self, output_name: &str, force: bool, require_focused_output: bool) {
+        let Some(auto_hide) = self.active.get(output_name).map(|active| active.auto_hide) else {
             return;
         };
-        if !force && !active.auto_hide {
+        if !force && !auto_hide {
             return;
         }
 
-        self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
-        let generation = self.auto_hide_generation;
         let configured_delay = Duration::from_millis(self.config.general.auto_hide_delay_ms);
-        let transition_delay = self
+        let transition = self.transition_mut(output_name);
+        transition.auto_hide_generation = transition.auto_hide_generation.wrapping_add(1);
+        let generation = transition.auto_hide_generation;
+        let transition_delay = transition
             .suppress_auto_hide_until
             .saturating_duration_since(Instant::now());
         let delay = configured_delay.max(transition_delay);
         let tx = self.internal_tx.clone();
+        let output_name = output_name.to_owned();
         tokio::spawn(async move {
             sleep(delay).await;
-            let _ = tx.send(InternalEvent::AutoHide(generation)).await;
+            let _ = tx
+                .send(InternalEvent::AutoHide {
+                    output_name,
+                    generation,
+                    require_focused_output,
+                })
+                .await;
         });
     }
 
@@ -1065,20 +1213,37 @@ impl State {
                 }
                 self.niri_connected = false;
             }
-            InternalEvent::AutoHide(generation) => {
-                if generation != self.auto_hide_generation
-                    || Instant::now() < self.suppress_auto_hide_until
+            InternalEvent::AutoHide {
+                output_name,
+                generation,
+                require_focused_output,
+            } => {
+                let Some(transition) = self.transitions.get(&output_name) else {
+                    return;
+                };
+                if generation != transition.auto_hide_generation
+                    || Instant::now() < transition.suppress_auto_hide_until
                 {
                     return;
                 }
-                let Some(active) = &self.active else {
+                if require_focused_output
+                    && self
+                        .focused_workspace()
+                        .and_then(|workspace| workspace.output.as_deref())
+                        != Some(output_name.as_str())
+                {
+                    return;
+                }
+                let Some(active) = self.active.get(&output_name) else {
                     return;
                 };
                 let panel_is_focused = self
                     .windows
                     .get(&active.window_id)
                     .is_some_and(|window| window.is_focused);
-                if !panel_is_focused && let Err(error) = self.hide(HideTrigger::Automatic).await {
+                if !panel_is_focused
+                    && let Err(error) = self.hide_output(&output_name, HideTrigger::Automatic).await
+                {
                     tracing::warn!(%error, "failed to hide panel automatically");
                 }
             }
@@ -1098,33 +1263,37 @@ impl State {
             _ => None,
         };
         let workspace_change = match &event {
-            Event::WorkspaceActivated { id, focused } if *focused => Some(*id),
+            Event::WorkspaceActivated { id, .. } => Some(*id),
             _ => None,
         };
         let closed_window = match &event {
             Event::WindowClosed { id } => Some(*id),
             _ => None,
         };
-        let geometry_changed_window = match &event {
-            Event::WindowOpenedOrChanged { window } => Some(window.id),
-            Event::WindowLayoutsChanged { changes } if changes.len() == 1 => {
-                changes.first().map(|(id, _)| *id)
-            }
-            Event::WindowLayoutsChanged { changes } => self.active.as_ref().and_then(|active| {
-                changes
-                    .iter()
-                    .any(|(id, _)| *id == active.window_id)
-                    .then_some(active.window_id)
-            }),
-            _ => None,
+        let geometry_changed_windows = match &event {
+            Event::WindowOpenedOrChanged { window } => vec![window.id],
+            Event::WindowLayoutsChanged { changes } => changes
+                .iter()
+                .filter_map(|(id, _)| {
+                    self.active
+                        .values()
+                        .any(|active| active.window_id == *id)
+                        .then_some(*id)
+                })
+                .collect(),
+            _ => Vec::new(),
         };
 
         self.apply_niri_event(event);
 
-        if self.active_panel_should_clear(closed_window)
-            && let Some(active) = self.active.take()
-        {
-            tracing::info!(panel = active.name, "panel window was closed or moved");
+        for output in self.active_outputs_to_clear(closed_window) {
+            if let Some(active) = self.active.remove(&output) {
+                tracing::info!(
+                    panel = active.name,
+                    output,
+                    "panel window was closed or moved"
+                );
+            }
         }
 
         if reconcile_panel_storage && let Err(error) = self.park_untracked_panel_windows().await {
@@ -1137,35 +1306,56 @@ impl State {
             tracing::warn!(%error, "failed to open panel waiting for its window");
         }
 
-        if let Err(error) = self
-            .correct_active_panel_position(geometry_changed_window)
-            .await
-        {
-            tracing::warn!(%error, "failed to correct floating panel position");
+        for window_id in geometry_changed_windows {
+            if let Err(error) = self.correct_active_panel_position(Some(window_id)).await {
+                tracing::warn!(%error, "failed to correct floating panel position");
+            }
         }
 
         if let Some(focused_id) = focus_change {
             if let Err(error) = self.deflect_hidden_panel_focus(focused_id).await {
                 tracing::warn!(%error, "failed to deflect focus from a parked panel");
             }
-            let Some(active) = &self.active else {
-                return;
-            };
-            if focused_id == Some(active.window_id) {
-                self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
-            } else if focused_id.is_some() || self.config.general.hide_on_null_focus {
-                self.schedule_hide(false);
+            let focused_output = focused_id
+                .and_then(|id| {
+                    self.windows
+                        .get(&id)
+                        .and_then(|window| window.workspace_id)
+                        .and_then(|workspace_id| self.workspaces.get(&workspace_id))
+                        .and_then(|workspace| workspace.output.clone())
+                })
+                .or_else(|| {
+                    self.focused_workspace()
+                        .and_then(|workspace| workspace.output.clone())
+                });
+            if let Some(output_name) = focused_output
+                && let Some(active) = self.active.get(&output_name)
+            {
+                if focused_id == Some(active.window_id) {
+                    let transition = self.transition_mut(&output_name);
+                    transition.auto_hide_generation =
+                        transition.auto_hide_generation.wrapping_add(1);
+                } else if focused_id.is_some() || self.config.general.hide_on_null_focus {
+                    // A cross-output focus transfer can briefly focus a regular
+                    // window (or no window) on the old output. Confirm where
+                    // focus settled when the delay expires before hiding.
+                    self.schedule_hide(&output_name, false, true);
+                }
             }
         }
 
         if let Some(workspace_id) = workspace_change
             && self.config.general.hide_on_workspace_change
+            && let Some(output_name) = self
+                .workspaces
+                .get(&workspace_id)
+                .and_then(|workspace| workspace.output.clone())
             && self
                 .active
-                .as_ref()
+                .get(&output_name)
                 .is_some_and(|active| active.workspace_id != workspace_id)
         {
-            self.schedule_hide(true);
+            self.schedule_hide(&output_name, true, false);
         }
     }
 
@@ -1178,8 +1368,9 @@ impl State {
             return Ok(());
         };
         if pending.show_when_ready {
-            if self.active.is_some() {
-                self.hide(HideTrigger::Explicit).await?;
+            if self.active.contains_key(&pending.output_name) {
+                self.hide_output(&pending.output_name, HideTrigger::Explicit)
+                    .await?;
             }
             self.place_panel(
                 &pending.name,
@@ -1444,14 +1635,25 @@ mod tests {
     }
 
     fn workspace(id: u64, idx: u8, name: Option<&str>, active: bool) -> Workspace {
+        workspace_on(id, idx, name, "DP-1", active, active)
+    }
+
+    fn workspace_on(
+        id: u64,
+        idx: u8,
+        name: Option<&str>,
+        output: &str,
+        active: bool,
+        focused: bool,
+    ) -> Workspace {
         Workspace {
             id,
             idx,
             name: name.map(str::to_owned),
-            output: Some("DP-1".into()),
+            output: Some(output.into()),
             is_urgent: false,
             is_active: active,
-            is_focused: active,
+            is_focused: focused,
             active_window_id: None,
         }
     }
@@ -1741,23 +1943,158 @@ mod tests {
     #[test]
     fn transition_events_cannot_clear_the_visible_panel_state() {
         let mut state = test_state();
-        state.active = Some(ActivePanel {
-            name: "obsidian".into(),
-            window_id: 5,
-            workspace_id: 10,
-            restore_window_id: None,
-            auto_hide: true,
-            close_animation_ms: 260,
-            side: Side::Right,
-            margin: 16,
-        });
+        state.active.insert(
+            "DP-1".into(),
+            ActivePanel {
+                name: "obsidian".into(),
+                output_name: "DP-1".into(),
+                window_id: 5,
+                workspace_id: 10,
+                restore_window_id: None,
+                auto_hide: true,
+                close_animation_ms: 260,
+                side: Side::Right,
+                margin: 16,
+            },
+        );
         state.windows.insert(5, window(5, Some("obsidian"), 99));
 
-        state.suppress_auto_hide_until = Instant::now() + Duration::from_secs(1);
-        assert!(!state.active_panel_should_clear(None));
+        state.transitions.insert(
+            "DP-1".into(),
+            OutputTransition {
+                suppress_auto_hide_until: Instant::now() + Duration::from_secs(1),
+                auto_hide_generation: 1,
+            },
+        );
+        assert!(state.active_outputs_to_clear(None).is_empty());
 
-        state.suppress_auto_hide_until = Instant::now() - Duration::from_secs(1);
-        assert!(state.active_panel_should_clear(None));
-        assert!(state.active_panel_should_clear(Some(5)));
+        state
+            .transitions
+            .get_mut("DP-1")
+            .unwrap()
+            .suppress_auto_hide_until = Instant::now() - Duration::from_secs(1);
+        assert_eq!(state.active_outputs_to_clear(None), vec!["DP-1"]);
+        assert_eq!(state.active_outputs_to_clear(Some(5)), vec!["DP-1"]);
+    }
+
+    #[test]
+    fn explicit_output_selects_its_active_workspace() {
+        let mut state = test_state();
+        state
+            .workspaces
+            .insert(7, workspace_on(7, 1, None, "DP-1", true, true));
+        state
+            .workspaces
+            .insert(20, workspace_on(20, 1, None, "HDMI-A-1", true, false));
+
+        assert_eq!(
+            state.target_workspace(None).map(|workspace| workspace.id),
+            Some(7)
+        );
+        assert_eq!(
+            state
+                .target_workspace(Some("HDMI-A-1"))
+                .map(|workspace| workspace.id),
+            Some(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_changes_only_schedule_auto_hide_on_the_same_output() {
+        let mut state = test_state();
+        state
+            .workspaces
+            .insert(7, workspace_on(7, 1, None, "DP-1", true, true));
+        state
+            .workspaces
+            .insert(20, workspace_on(20, 1, None, "HDMI-A-1", true, false));
+        state.windows.insert(11, window(11, Some("terminal"), 7));
+        state.windows.insert(42, window(42, Some("ticktick"), 7));
+        state.windows.insert(50, window(50, Some("obsidian"), 20));
+        state.active.insert(
+            "DP-1".into(),
+            ActivePanel {
+                name: "ticktick".into(),
+                output_name: "DP-1".into(),
+                window_id: 42,
+                workspace_id: 7,
+                restore_window_id: Some(11),
+                auto_hide: true,
+                close_animation_ms: 260,
+                side: Side::Right,
+                margin: 4,
+            },
+        );
+        state.active.insert(
+            "HDMI-A-1".into(),
+            ActivePanel {
+                name: "obsidian".into(),
+                output_name: "HDMI-A-1".into(),
+                window_id: 50,
+                workspace_id: 20,
+                restore_window_id: None,
+                auto_hide: true,
+                close_animation_ms: 260,
+                side: Side::Right,
+                margin: 4,
+            },
+        );
+
+        state
+            .handle_niri_event(Event::WindowFocusChanged { id: Some(11) })
+            .await;
+
+        assert_eq!(
+            state
+                .transitions
+                .get("DP-1")
+                .map(|transition| transition.auto_hide_generation),
+            Some(1)
+        );
+        assert!(!state.transitions.contains_key("HDMI-A-1"));
+        assert!(state.active.contains_key("HDMI-A-1"));
+    }
+
+    #[tokio::test]
+    async fn null_focus_does_not_hide_a_panel_after_focus_reaches_another_output() {
+        let mut state = test_state();
+        state
+            .workspaces
+            .insert(7, workspace_on(7, 1, None, "eDP-1", true, false));
+        state
+            .workspaces
+            .insert(20, workspace_on(20, 1, None, "HDMI-A-1", true, true));
+        state.windows.insert(42, window(42, Some("obsidian"), 7));
+        state.active.insert(
+            "eDP-1".into(),
+            ActivePanel {
+                name: "obsidian".into(),
+                output_name: "eDP-1".into(),
+                window_id: 42,
+                workspace_id: 7,
+                restore_window_id: None,
+                auto_hide: true,
+                close_animation_ms: 260,
+                side: Side::Right,
+                margin: 4,
+            },
+        );
+        state.transitions.insert(
+            "eDP-1".into(),
+            OutputTransition {
+                suppress_auto_hide_until: Instant::now() - Duration::from_secs(1),
+                auto_hide_generation: 1,
+            },
+        );
+
+        state
+            .handle_internal(InternalEvent::AutoHide {
+                output_name: "eDP-1".into(),
+                generation: 1,
+                require_focused_output: true,
+            })
+            .await;
+
+        assert!(state.active.contains_key("eDP-1"));
     }
 }

@@ -14,6 +14,7 @@ use crate::config::Side;
 pub enum ControlCommand {
     Toggle {
         panel: String,
+        output: Option<String>,
         width: Option<f64>,
         height: Option<f64>,
         margin: Option<u32>,
@@ -23,6 +24,7 @@ pub enum ControlCommand {
     },
     Show {
         panel: String,
+        output: Option<String>,
         width: Option<f64>,
         height: Option<f64>,
         margin: Option<u32>,
@@ -30,8 +32,12 @@ pub enum ControlCommand {
         auto_hide: Option<bool>,
         close_animation_ms: Option<u64>,
     },
-    Hide,
-    Status,
+    Hide {
+        output: Option<String>,
+    },
+    Status {
+        output: Option<String>,
+    },
     Reload,
 }
 

@@ -26,6 +26,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Target a niri output by name (defaults to the focused output).
+    #[arg(long, global = true)]
+    output: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -101,6 +105,7 @@ async fn main() {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or(config::default_config_path()?);
+    let output = cli.output;
 
     match cli.command {
         Command::Daemon => {
@@ -149,6 +154,7 @@ async fn run() -> Result<()> {
                     close_animation_ms,
                 } => ControlCommand::Toggle {
                     panel,
+                    output,
                     width,
                     height,
                     margin,
@@ -166,6 +172,7 @@ async fn run() -> Result<()> {
                     close_animation_ms,
                 } => ControlCommand::Show {
                     panel,
+                    output,
                     width,
                     height,
                     margin,
@@ -173,8 +180,8 @@ async fn run() -> Result<()> {
                     auto_hide,
                     close_animation_ms,
                 },
-                Command::Hide => ControlCommand::Hide,
-                Command::Status => ControlCommand::Status,
+                Command::Hide => ControlCommand::Hide { output },
+                Command::Status => ControlCommand::Status { output },
                 Command::Reload => ControlCommand::Reload,
                 Command::Daemon | Command::ValidateConfig | Command::PrintExampleConfig => {
                     unreachable!()

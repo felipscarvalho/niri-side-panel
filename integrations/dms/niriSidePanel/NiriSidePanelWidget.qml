@@ -14,6 +14,7 @@ PluginComponent {
     property string errorText: ""
     property int commandSerial: 0
 
+    readonly property string outputName: root.parentScreen?.name || ""
     readonly property string defaultBinaryPath: Quickshell.env("HOME") + "/.local/bin/niri-side-panel"
     readonly property string configuredBinaryPath: pluginData.binaryPath || ""
     readonly property string binaryPath: configuredBinaryPath === "" || configuredBinaryPath === "niri-side-panel"
@@ -43,7 +44,7 @@ PluginComponent {
         commandSerial += 1;
         const command = [binaryPath].concat(arguments);
         Proc.runCommand(
-            "niriSidePanel." + commandSerial,
+            "niriSidePanel." + outputName.replace(/[^a-zA-Z0-9]/g, "_") + "." + commandSerial,
             command,
             callback,
             0,
@@ -51,8 +52,15 @@ PluginComponent {
         );
     }
 
+    function scoped(arguments) {
+        const result = arguments.slice();
+        if (outputName !== "")
+            result.push("--output", outputName);
+        return result;
+    }
+
     function refreshStatus() {
-        run(["--json", "status"], (stdout, exitCode) => {
+        run(scoped(["--json", "status"]), (stdout, exitCode) => {
             daemonOnline = exitCode === 0;
             if (exitCode !== 0) {
                 activePanel = "";
@@ -72,7 +80,7 @@ PluginComponent {
     function togglePanel(panel, width) {
         busy = true;
         errorText = "";
-        run([
+        run(scoped([
             "--json",
             "toggle",
             panel,
@@ -82,7 +90,7 @@ PluginComponent {
             "--side", panelSide,
             "--close-animation-ms", String(closeAnimationMs),
             "--auto-hide", autoHide ? "true" : "false"
-        ], (stdout, exitCode) => {
+        ]), (stdout, exitCode) => {
             busy = false;
             if (exitCode !== 0) {
                 errorText = stdout.trim() || "Could not reach niri-side-panel";
@@ -94,7 +102,7 @@ PluginComponent {
 
     function hidePanel() {
         busy = true;
-        run(["--json", "hide"], (stdout, exitCode) => {
+        run(scoped(["--json", "hide"]), (stdout, exitCode) => {
             busy = false;
             if (exitCode !== 0)
                 ToastService.showError(stdout.trim() || "Could not hide the panel");
@@ -205,7 +213,7 @@ PluginComponent {
         PopoutComponent {
             headerText: "Side panels"
             detailsText: root.daemonOnline
-                ? "Floating application panels managed by niri"
+                ? "Floating application panels on " + (root.outputName || "the focused output")
                 : "Daemon offline — start niri-side-panel daemon"
             showCloseButton: true
 
