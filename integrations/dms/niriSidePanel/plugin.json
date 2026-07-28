@@ -2,7 +2,7 @@
   "id": "niriSidePanel",
   "name": "Niri Side Panels",
   "description": "Open TickTick and Obsidian as floating side panels",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "niri-side-panel",
   "type": "widget",
   "capabilities": [

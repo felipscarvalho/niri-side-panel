@@ -4,9 +4,10 @@ Um drawer para o niri que usa janelas reais de aplicativos. A janela do
 TickTick ou Obsidian aparece como um painel floating ancorado à direita ou à
 esquerda do workspace atual, sem redimensionar as janelas tiled.
 
-Ao fechar o painel, a aplicação é movida para o workspace nomeado
-`__sidepanel`. Clicar em outra janela, no desktop ou mudar de workspace também
-fecha o painel quando `auto_hide` está habilitado.
+Ao fechar o painel, a aplicação permanece no último workspace, mas vira uma
+coluna tiled sem foco à direita da janela em uso. Clicar em outra janela, no
+desktop ou mudar de workspace também fecha o painel quando `auto_hide` está
+habilitado.
 
 ## Como funciona
 
@@ -16,14 +17,14 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 1. acompanha workspaces, janelas e foco pelo `event-stream`;
 2. localiza a janela pelo `app_id`;
 3. inicia o Flatpak quando a aplicação ainda não está aberta;
-4. move a janela do workspace de estacionamento para o workspace focado;
+4. move a janela para o workspace focado;
 5. transforma-a em floating, aplica largura e altura e a ancora na borda;
-6. quando o foco sai, estaciona a janela novamente.
+6. ao fechar, devolve primeiro o foco à janela anterior e transforma o painel
+   em uma coluna tiled à direita, sem rolar a viewport.
 
 O daemon nunca encerra TickTick ou Obsidian. As aplicações continuam abertas no
-workspace de estacionamento, então as próximas aberturas são imediatas.
-O workspace de estacionamento é mantido no fim da lista do seu monitor, sem
-ocupar o índice 1.
+último workspace em que foram usadas, então as próximas aberturas são imediatas.
+Nenhum workspace especial é criado ou reservado.
 
 ## Requisitos
 
@@ -81,8 +82,8 @@ de `~/.local/bin` estar no `PATH` da sessão gráfica.
 ### Atalhos do niri
 
 O instalador inclui automaticamente
-[integrations/niri/config.kdl](integrations/niri/config.kdl). O arquivo cria o
-workspace de estacionamento, as regras das janelas Flatpak e estes atalhos:
+[integrations/niri/config.kdl](integrations/niri/config.kdl). O arquivo instala
+as regras das janelas Flatpak e estes atalhos:
 
 | Atalho | Ação |
 |---|---|
@@ -188,7 +189,6 @@ A configuração inicial já aponta para os IDs Flatpak corretos:
 
 ```toml
 [general]
-stash_workspace = "__sidepanel"
 auto_hide_delay_ms = 180
 hide_on_null_focus = true
 hide_on_workspace_change = true
@@ -220,10 +220,13 @@ niri-side-panel reload
 
 ## Limitações conhecidas
 
-- `__sidepanel` é um workspace nomeado normal e ainda aparece no fim do
-  overview. O niri não expõe um workspace scratchpad oculto. O daemon impede
-  que ele permaneça ativo, move janelas não configuradas para um workspace
-  normal e o reposiciona quando a topologia muda.
+- Um painel fechado continua sendo uma janela tiled no último workspace em que
+  foi usado. Por isso, ele aparece no overview e mantém esse workspace vivo
+  quando for a única janela restante. Se um comando de foco alcançar essa
+  coluna, o daemon devolve o foco a uma janela comum.
+- O fechamento discreto depende de existir uma janela tiled comum no workspace.
+  Quando o painel for a única janela disponível, o niri não possui uma área
+  invisível onde seja possível mantê-lo aberto.
 - Com `height = 1.0`, o daemon usa a altura da janela tiled ativa como
   referência. Assim, o painel respeita os mesmos gaps superiores e inferiores
   do workspace. Aplicações ainda podem impor um tamanho mínimo; o daemon usa a

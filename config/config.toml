@@ -1,7 +1,6 @@
 # TickTick and Obsidian are installed as Flatpaks.
 
 [general]
-stash_workspace = "__sidepanel"
 auto_hide_delay_ms = 180
 hide_on_null_focus = true
 hide_on_workspace_change = true

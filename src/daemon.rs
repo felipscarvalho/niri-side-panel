@@ -32,6 +32,40 @@ fn right_panel_x(output_width: f64, actual_width: f64, margin: u32) -> f64 {
     (output_width - actual_width - f64::from(margin)).max(0.0)
 }
 
+fn park_actions(
+    window_id: u64,
+    source_workspace_id: Option<u64>,
+    target_workspace_id: u64,
+    focus_target_id: Option<u64>,
+    panel_had_focus: bool,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+
+    // Give focus back before converting the panel. niri inserts an unfocused
+    // floating window immediately to the right of the active tiled column
+    // without scrolling the workspace view.
+    if panel_had_focus {
+        if let Some(id) = focus_target_id {
+            actions.push(Action::FocusWindow { id });
+        } else {
+            actions.push(Action::FocusWindowPrevious {});
+        }
+    }
+
+    if source_workspace_id != Some(target_workspace_id) {
+        actions.push(Action::MoveWindowToWorkspace {
+            window_id: Some(window_id),
+            reference: WorkspaceReferenceArg::Id(target_workspace_id),
+            focus: false,
+        });
+    }
+
+    actions.push(Action::MoveWindowToTiling {
+        id: Some(window_id),
+    });
+    actions
+}
+
 fn show_actions(
     panel: &PanelConfig,
     window_id: u64,
@@ -95,6 +129,7 @@ struct ActivePanel {
     name: String,
     window_id: u64,
     workspace_id: u64,
+    restore_window_id: Option<u64>,
     auto_hide: bool,
     side: Side,
     margin: u32,
@@ -106,6 +141,7 @@ struct PendingPanel {
     config: PanelConfig,
     workspace_id: u64,
     workspace_height: Option<i32>,
+    restore_window_id: Option<u64>,
     launched_at: Instant,
     show_when_ready: bool,
 }
@@ -123,6 +159,7 @@ struct State {
     workspaces: HashMap<u64, Workspace>,
     active: Option<ActivePanel>,
     pending: HashMap<String, PendingPanel>,
+    parking_in_flight: HashMap<u64, Instant>,
     niri_connected: bool,
     suppress_auto_hide_until: Instant,
     auto_hide_generation: u64,
@@ -138,6 +175,7 @@ impl State {
             workspaces: HashMap::new(),
             active: None,
             pending: HashMap::new(),
+            parking_in_flight: HashMap::new(),
             niri_connected: false,
             suppress_auto_hide_until: Instant::now(),
             auto_hide_generation: 0,
@@ -202,7 +240,7 @@ impl State {
         if let Some(pending) = self.pending.get_mut(panel) {
             pending.show_when_ready = false;
             return Ok(format!(
-                "{panel} launch canceled; the application will finish starting in the parking workspace"
+                "{panel} launch canceled; the application will be parked on the current workspace"
             ));
         }
         self.show(panel, width, height, margin, side, auto_hide)
@@ -264,6 +302,10 @@ impl State {
             .map(|workspace| workspace.id)
             .context("niri did not report a focused workspace")?;
         let workspace_height = self.workspace_tiled_height(workspace_id);
+        let restore_window_id = self.regular_tiled_window_id(
+            workspace_id,
+            self.active.as_ref().map(|active| active.window_id),
+        );
 
         for pending in self.pending.values_mut() {
             pending.show_when_ready = false;
@@ -280,6 +322,7 @@ impl State {
                 window.id,
                 workspace_id,
                 workspace_height,
+                restore_window_id,
             )
             .await?;
             return Ok(format!("panel {panel} opened"));
@@ -289,6 +332,7 @@ impl State {
             pending.config = panel_config;
             pending.workspace_id = workspace_id;
             pending.workspace_height = workspace_height;
+            pending.restore_window_id = restore_window_id;
             pending.show_when_ready = true;
         } else {
             self.launch_flatpak(panel, &panel_config).await?;
@@ -299,6 +343,7 @@ impl State {
                     config: panel_config,
                     workspace_id,
                     workspace_height,
+                    restore_window_id,
                     launched_at: Instant::now(),
                     show_when_ready: true,
                 },
@@ -316,6 +361,7 @@ impl State {
         window_id: u64,
         workspace_id: u64,
         workspace_height: Option<i32>,
+        restore_window_id: Option<u64>,
     ) -> Result<()> {
         if !self.workspaces.contains_key(&workspace_id) {
             bail!("the target workspace no longer exists");
@@ -331,10 +377,12 @@ impl State {
             name: name.into(),
             window_id,
             workspace_id,
+            restore_window_id,
             auto_hide: panel.auto_hide,
             side: panel.side,
             margin: panel.margin,
         });
+        self.parking_in_flight.remove(&window_id);
         self.pending.remove(name);
         tracing::info!(panel = name, window_id, workspace_id, "panel opened");
         Ok(())
@@ -369,13 +417,63 @@ impl State {
     }
 
     async fn hide_inner(&self, active: &ActivePanel) -> Result<()> {
+        let window = self
+            .windows
+            .get(&active.window_id)
+            .context("the active panel window no longer exists")?;
+        let source_workspace_id = window.workspace_id;
+        let target_workspace_id = self
+            .workspaces
+            .contains_key(&active.workspace_id)
+            .then_some(active.workspace_id)
+            .or(source_workspace_id)
+            .context("the active panel is not attached to a workspace")?;
+        let panel_had_focus = window.is_focused;
+        let focus_target_id = panel_had_focus
+            .then(|| {
+                active
+                    .restore_window_id
+                    .filter(|id| self.is_regular_tiled_window_on(*id, target_workspace_id))
+                    .or_else(|| {
+                        self.regular_tiled_window_id(target_workspace_id, Some(active.window_id))
+                    })
+            })
+            .flatten();
+
+        self.park_window(
+            active.window_id,
+            source_workspace_id,
+            target_workspace_id,
+            focus_target_id,
+            panel_had_focus,
+        )
+        .await
+    }
+
+    async fn park_window(
+        &self,
+        window_id: u64,
+        source_workspace_id: Option<u64>,
+        target_workspace_id: u64,
+        focus_target_id: Option<u64>,
+        panel_had_focus: bool,
+    ) -> Result<()> {
         let mut niri = NiriClient::connect().await?;
-        niri.action(Action::MoveWindowToWorkspace {
-            window_id: Some(active.window_id),
-            reference: WorkspaceReferenceArg::Name(self.config.general.stash_workspace.clone()),
-            focus: false,
-        })
-        .await?;
+        for action in park_actions(
+            window_id,
+            source_workspace_id,
+            target_workspace_id,
+            focus_target_id,
+            panel_had_focus,
+        ) {
+            niri.action(action).await?;
+        }
+        tracing::debug!(
+            window_id,
+            target_workspace_id,
+            focus_target_id,
+            "panel parked as an unfocused tiled column"
+        );
         Ok(())
     }
 
@@ -427,7 +525,6 @@ impl State {
     }
 
     fn status(&self) -> ControlReply {
-        let stash_id = self.stash_workspace().map(|workspace| workspace.id);
         let panels = self
             .config
             .panels
@@ -439,8 +536,11 @@ impl State {
                     "flatpak_id": self.config.panels[name].flatpak_id,
                     "running": window.is_some(),
                     "window_id": window.map(|window| window.id),
-                    "parked": stash_id.is_some()
-                        && window.is_some_and(|window| window.workspace_id == stash_id),
+                    "workspace_id": window.and_then(|window| window.workspace_id),
+                    "is_floating": window.map(|window| window.is_floating),
+                    "parked": window.is_some()
+                        && !self.pending.contains_key(name)
+                        && !self.active.as_ref().is_some_and(|active| active.name == *name),
                     "visible": self.active.as_ref().is_some_and(|active| active.name == *name),
                 })
             })
@@ -449,8 +549,7 @@ impl State {
         ControlReply::data(json!({
             "daemon_pid": std::process::id(),
             "niri_connected": self.niri_connected,
-            "stash_workspace": self.config.general.stash_workspace,
-            "stash_workspace_found": stash_id.is_some(),
+            "storage_mode": "last_workspace_tiled",
             "active": self.active.as_ref().map(|active| &active.name),
             "pending": self.pending.values().map(|pending| json!({
                 "name": pending.name,
@@ -465,19 +564,6 @@ impl State {
         if !self.niri_connected || self.workspaces.is_empty() {
             bail!("niri state is not available yet; try again in a moment");
         }
-        let Some(stash) = self.stash_workspace() else {
-            bail!(
-                "named workspace {:?} does not exist; add it to niri's config.kdl \
-                 as shown in integrations/niri/config.kdl",
-                self.config.general.stash_workspace
-            );
-        };
-        if stash.is_focused {
-            bail!(
-                "the parking workspace {:?} is focused; switch to a regular workspace and try again",
-                self.config.general.stash_workspace
-            );
-        }
         Ok(())
     }
 
@@ -485,12 +571,6 @@ impl State {
         self.workspaces
             .values()
             .find(|workspace| workspace.is_focused)
-    }
-
-    fn stash_workspace(&self) -> Option<&Workspace> {
-        self.workspaces.values().find(|workspace| {
-            workspace.name.as_deref() == Some(&self.config.general.stash_workspace)
-        })
     }
 
     fn find_panel_window(&self, panel: &str) -> Option<&Window> {
@@ -538,110 +618,210 @@ impl State {
             .any(|panel| self.config.panel_matches(panel, window.app_id.as_deref()))
     }
 
-    fn replacement_workspace(&self, stash: &Workspace) -> Option<&Workspace> {
-        self.workspaces
-            .values()
-            .filter(|workspace| workspace.id != stash.id && workspace.output == stash.output)
-            .min_by_key(|workspace| (!workspace.is_active, workspace.idx))
+    fn panel_name_for_window(&self, window: &Window) -> Option<&str> {
+        self.config.panels.keys().find_map(|name| {
+            self.config
+                .panel_matches(name, window.app_id.as_deref())
+                .then_some(name.as_str())
+        })
     }
 
-    fn stash_target_index(&self, stash: &Workspace) -> Option<usize> {
-        let last_index = self
+    fn is_regular_tiled_window_on(&self, window_id: u64, workspace_id: u64) -> bool {
+        self.windows.get(&window_id).is_some_and(|window| {
+            window.workspace_id == Some(workspace_id)
+                && !window.is_floating
+                && !self.is_configured_panel_window(window)
+        })
+    }
+
+    fn regular_tiled_window_id(
+        &self,
+        workspace_id: u64,
+        except_window_id: Option<u64>,
+    ) -> Option<u64> {
+        let active_window_id = self
             .workspaces
-            .values()
-            .filter(|workspace| workspace.output == stash.output)
-            .map(|workspace| workspace.idx)
-            .max()?;
+            .get(&workspace_id)
+            .and_then(|workspace| workspace.active_window_id);
 
-        // A non-empty named workspace normally settles immediately above niri's
-        // mandatory empty workspace. Index 1 is always moved once, including
-        // the two-workspace startup case.
-        if stash.idx == 1 || stash.idx.saturating_add(1) < last_index {
-            Some(usize::from(last_index))
-        } else {
-            None
-        }
-    }
-
-    fn foreign_stash_window_ids(&self, stash_id: u64) -> Vec<u64> {
         self.windows
             .values()
             .filter(|window| {
-                window.workspace_id == Some(stash_id)
-                    && window.app_id.is_some()
+                Some(window.id) != except_window_id
+                    && window.workspace_id == Some(workspace_id)
+                    && !window.is_floating
                     && !self.is_configured_panel_window(window)
             })
+            .max_by_key(|window| {
+                let timestamp = window.focus_timestamp;
+                (
+                    Some(window.id) == active_window_id,
+                    window.is_focused,
+                    timestamp.map_or(0, |value| value.secs),
+                    timestamp.map_or(0, |value| value.nanos),
+                )
+            })
             .map(|window| window.id)
-            .collect()
     }
 
-    async fn keep_stash_reserved(&mut self) -> Result<()> {
-        let Some(stash) = self.stash_workspace().cloned() else {
-            return Ok(());
+    fn legacy_stash_name(&self) -> &str {
+        self.config
+            .general
+            .legacy_stash_workspace
+            .as_deref()
+            .unwrap_or("__sidepanel")
+    }
+
+    fn workspace_has_only_panel_windows(&self, workspace_id: u64) -> bool {
+        let mut windows = self
+            .windows
+            .values()
+            .filter(|window| window.workspace_id == Some(workspace_id));
+        let Some(first) = windows.next() else {
+            return false;
         };
+        self.is_configured_panel_window(first)
+            && windows.all(|window| self.is_configured_panel_window(window))
+    }
 
-        let foreign_windows = self.foreign_stash_window_ids(stash.id);
-        let target_index = self.stash_target_index(&stash);
+    fn parking_target_workspace_id(&self, source_workspace_id: Option<u64>) -> Option<u64> {
+        let source_is_legacy_stash = source_workspace_id
+            .and_then(|id| self.workspaces.get(&id))
+            .is_some_and(|workspace| workspace.name.as_deref() == Some(self.legacy_stash_name()));
+        let source_has_only_panels =
+            source_workspace_id.is_some_and(|id| self.workspace_has_only_panel_windows(id));
 
-        if foreign_windows.is_empty() && !stash.is_active && target_index.is_none() {
-            return Ok(());
+        if !source_is_legacy_stash
+            && !source_has_only_panels
+            && let Some(id) = source_workspace_id
+            && self.workspaces.contains_key(&id)
+        {
+            return Some(id);
         }
 
-        let replacement = if !foreign_windows.is_empty() || stash.is_active {
-            Some(
-                self.replacement_workspace(&stash)
-                    .cloned()
-                    .context("the parking workspace has no neighboring workspace on its output")?,
-            )
-        } else {
-            None
-        };
-        let original_focused_workspace = self.focused_workspace().map(|workspace| workspace.id);
-        let mut niri = NiriClient::connect().await?;
-
-        for window_id in &foreign_windows {
-            niri.action(Action::MoveWindowToWorkspace {
-                window_id: Some(*window_id),
-                reference: WorkspaceReferenceArg::Id(replacement.as_ref().unwrap().id),
-                focus: false,
+        self.focused_workspace()
+            .filter(|workspace| {
+                Some(workspace.id) != source_workspace_id
+                    && workspace.name.as_deref() != Some(self.legacy_stash_name())
+                    && self.regular_tiled_window_id(workspace.id, None).is_some()
             })
-            .await?;
-        }
-
-        if stash.is_active {
-            let replacement = replacement.as_ref().unwrap();
-            niri.action(Action::FocusWorkspace {
-                reference: WorkspaceReferenceArg::Id(replacement.id),
-            })
-            .await?;
-            if let Some(workspace_id) = original_focused_workspace
-                && workspace_id != stash.id
-                && workspace_id != replacement.id
-            {
-                niri.action(Action::FocusWorkspace {
-                    reference: WorkspaceReferenceArg::Id(workspace_id),
+            .or_else(|| {
+                self.workspaces.values().find(|workspace| {
+                    Some(workspace.id) != source_workspace_id
+                        && workspace.is_active
+                        && self.regular_tiled_window_id(workspace.id, None).is_some()
+                        && workspace.name.as_deref() != Some(self.legacy_stash_name())
                 })
-                .await?;
-            }
-        }
-
-        if let Some(index) = target_index {
-            niri.action(Action::MoveWorkspaceToIndex {
-                index,
-                reference: Some(WorkspaceReferenceArg::Name(
-                    self.config.general.stash_workspace.clone(),
-                )),
             })
-            .await?;
+            .or_else(|| {
+                self.workspaces.values().find(|workspace| {
+                    Some(workspace.id) != source_workspace_id
+                        && workspace.name.as_deref() != Some(self.legacy_stash_name())
+                        && self.regular_tiled_window_id(workspace.id, None).is_some()
+                })
+            })
+            .map(|workspace| workspace.id)
+    }
+
+    async fn park_untracked_panel_windows(&mut self) -> Result<()> {
+        self.parking_in_flight
+            .retain(|_, started| started.elapsed() < TRANSITION_GRACE);
+        let candidates = self
+            .windows
+            .values()
+            .filter_map(|window| {
+                let name = self.panel_name_for_window(window)?;
+                let is_active = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.window_id == window.id);
+                let is_pending = self.pending.contains_key(name);
+                let is_already_parking = self.parking_in_flight.contains_key(&window.id);
+                let is_in_legacy_stash = window
+                    .workspace_id
+                    .and_then(|id| self.workspaces.get(&id))
+                    .is_some_and(|workspace| {
+                        workspace.name.as_deref() == Some(self.legacy_stash_name())
+                    });
+                let is_in_panel_only_workspace = window
+                    .workspace_id
+                    .is_some_and(|id| self.workspace_has_only_panel_windows(id));
+
+                (!is_active
+                    && !is_pending
+                    && !is_already_parking
+                    && (window.is_floating || is_in_legacy_stash || is_in_panel_only_workspace))
+                    .then_some((
+                        name.to_owned(),
+                        window.id,
+                        window.workspace_id,
+                        window.is_focused,
+                    ))
+            })
+            .collect::<Vec<_>>();
+
+        for (name, window_id, source_workspace_id, panel_had_focus) in candidates {
+            let target_workspace_id = self
+                .parking_target_workspace_id(source_workspace_id)
+                .context("no regular workspace is available to park a panel")?;
+            let focus_target_id =
+                self.regular_tiled_window_id(target_workspace_id, Some(window_id));
+            self.parking_in_flight.insert(window_id, Instant::now());
+            if let Err(error) = self
+                .park_window(
+                    window_id,
+                    source_workspace_id,
+                    target_workspace_id,
+                    focus_target_id,
+                    panel_had_focus,
+                )
+                .await
+            {
+                self.parking_in_flight.remove(&window_id);
+                return Err(error);
+            }
+            tracing::info!(
+                panel = name,
+                window_id,
+                target_workspace_id,
+                "untracked panel parked on a regular workspace"
+            );
+        }
+        Ok(())
+    }
+
+    async fn deflect_hidden_panel_focus(&self, focused_id: Option<u64>) -> Result<bool> {
+        let Some(focused_id) = focused_id else {
+            return Ok(false);
+        };
+        let Some(window) = self.windows.get(&focused_id) else {
+            return Ok(false);
+        };
+        if window.is_floating
+            || !self.is_configured_panel_window(window)
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.window_id == focused_id)
+        {
+            return Ok(false);
         }
 
-        tracing::info!(
-            workspace = self.config.general.stash_workspace,
-            moved_windows = foreign_windows.len(),
-            target_index,
-            "parking workspace reserved"
+        let Some(workspace_id) = window.workspace_id else {
+            return Ok(false);
+        };
+        let mut niri = NiriClient::connect().await?;
+        if let Some(id) = self.regular_tiled_window_id(workspace_id, Some(focused_id)) {
+            niri.action(Action::FocusWindow { id }).await?;
+        } else {
+            niri.action(Action::FocusWindowPrevious {}).await?;
+        }
+        tracing::debug!(
+            window_id = focused_id,
+            workspace_id,
+            "deflected focus from a parked panel"
         );
-        Ok(())
+        Ok(true)
     }
 
     fn begin_transition(&mut self) {
@@ -675,6 +855,9 @@ impl State {
         let Some(window) = self.windows.get(&active.window_id) else {
             return Ok(());
         };
+        if !window.is_floating {
+            return Ok(());
+        }
         let Some((current_x, _)) = window.layout.tile_pos_in_workspace_view else {
             return Ok(());
         };
@@ -769,12 +952,12 @@ impl State {
     }
 
     async fn handle_niri_event(&mut self, event: Event) {
-        let maintain_stash = matches!(
+        let reconcile_panel_storage = matches!(
             &event,
             Event::WorkspacesChanged { .. }
-                | Event::WorkspaceActivated { .. }
                 | Event::WindowsChanged { .. }
                 | Event::WindowOpenedOrChanged { .. }
+                | Event::WindowClosed { .. }
         );
         let focus_change = match &event {
             Event::WindowFocusChanged { id } => Some(*id),
@@ -804,14 +987,14 @@ impl State {
 
         self.apply_niri_event(event);
 
-        if maintain_stash && let Err(error) = self.keep_stash_reserved().await {
-            tracing::warn!(%error, "failed to reserve the parking workspace");
-        }
-
         if self.active_panel_should_clear(closed_window)
             && let Some(active) = self.active.take()
         {
             tracing::info!(panel = active.name, "panel window was closed or moved");
+        }
+
+        if reconcile_panel_storage && let Err(error) = self.park_untracked_panel_windows().await {
+            tracing::warn!(%error, "failed to park an untracked panel window");
         }
 
         if !self.pending.is_empty()
@@ -828,6 +1011,9 @@ impl State {
         }
 
         if let Some(focused_id) = focus_change {
+            if let Err(error) = self.deflect_hidden_panel_focus(focused_id).await {
+                tracing::warn!(%error, "failed to deflect focus from a parked panel");
+            }
             let Some(active) = &self.active else {
                 return;
             };
@@ -867,15 +1053,32 @@ impl State {
                 window_id,
                 pending.workspace_id,
                 pending.workspace_height,
+                pending.restore_window_id,
             )
             .await
         } else {
-            let mut niri = NiriClient::connect().await?;
-            niri.action(Action::MoveWindowToWorkspace {
-                window_id: Some(window_id),
-                reference: WorkspaceReferenceArg::Name(self.config.general.stash_workspace.clone()),
-                focus: false,
-            })
+            let window = self
+                .windows
+                .get(&window_id)
+                .context("the panel window disappeared while it was starting")?;
+            let source_workspace_id = window.workspace_id;
+            let target_workspace_id = self
+                .workspaces
+                .contains_key(&pending.workspace_id)
+                .then_some(pending.workspace_id)
+                .or_else(|| self.parking_target_workspace_id(source_workspace_id))
+                .context("no workspace is available to park the canceled panel")?;
+            let focus_target_id = pending
+                .restore_window_id
+                .filter(|id| self.is_regular_tiled_window_on(*id, target_workspace_id))
+                .or_else(|| self.regular_tiled_window_id(target_workspace_id, Some(window_id)));
+            self.park_window(
+                window_id,
+                source_workspace_id,
+                target_workspace_id,
+                focus_target_id,
+                window.is_focused,
+            )
             .await?;
             self.pending.remove(&name);
             Ok(())
@@ -939,6 +1142,7 @@ impl State {
             }
             Event::WindowClosed { id } => {
                 self.windows.remove(&id);
+                self.parking_in_flight.remove(&id);
             }
             Event::WindowFocusChanged { id } => {
                 for window in self.windows.values_mut() {
@@ -1139,29 +1343,43 @@ mod tests {
     }
 
     #[test]
-    fn replacement_prefers_the_active_workspace_on_the_same_output() {
-        let mut state = test_state();
-        let stash = workspace(1, 1, Some("__sidepanel"), false);
-        state.workspaces.insert(stash.id, stash.clone());
-        state.workspaces.insert(2, workspace(2, 2, None, false));
-        state.workspaces.insert(3, workspace(3, 3, None, true));
+    fn parking_restores_focus_before_converting_the_panel_to_tiled() {
+        let actions = park_actions(42, Some(7), 7, Some(11), true);
 
-        assert_eq!(state.replacement_workspace(&stash).unwrap().id, 3);
+        assert!(matches!(actions[0], Action::FocusWindow { id: 11 }));
+        assert!(matches!(
+            actions[1],
+            Action::MoveWindowToTiling { id: Some(42) }
+        ));
+        assert_eq!(actions.len(), 2);
     }
 
     #[test]
-    fn only_foreign_windows_are_evacuated_from_the_stash() {
-        let mut state = test_state();
-        state.windows.insert(1, window(1, Some("ticktick"), 10));
-        state
-            .windows
-            .insert(2, window(2, Some("md.obsidian.Obsidian"), 10));
-        state
-            .windows
-            .insert(3, window(3, Some("Vivaldi-flatpak"), 10));
-        state.windows.insert(4, window(4, None, 10));
+    fn parking_after_focus_already_changed_does_not_move_focus() {
+        let actions = park_actions(42, Some(7), 7, Some(11), false);
 
-        assert_eq!(state.foreign_stash_window_ids(10), vec![3]);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::MoveWindowToTiling { id: Some(42) }]
+        ));
+    }
+
+    #[test]
+    fn legacy_workspace_migration_never_follows_the_panel() {
+        let actions = park_actions(42, Some(10), 7, Some(11), false);
+
+        assert!(matches!(
+            actions[0],
+            Action::MoveWindowToWorkspace {
+                window_id: Some(42),
+                reference: WorkspaceReferenceArg::Id(7),
+                focus: false,
+            }
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::MoveWindowToTiling { id: Some(42) }
+        ));
     }
 
     #[test]
@@ -1286,33 +1504,35 @@ mod tests {
     }
 
     #[test]
-    fn stash_is_moved_from_first_or_from_above_regular_workspaces() {
+    fn regular_focus_target_ignores_panels_and_floating_windows() {
         let mut state = test_state();
-        let stash = workspace(1, 1, Some("__sidepanel"), false);
-        state.workspaces.insert(stash.id, stash.clone());
-        state.workspaces.insert(2, workspace(2, 2, None, true));
-        state.workspaces.insert(3, workspace(3, 3, None, false));
-        assert_eq!(state.stash_target_index(&stash), Some(3));
+        let mut current = workspace(7, 1, None, true);
+        current.active_window_id = Some(42);
+        state.workspaces.insert(7, current);
 
-        state.workspaces.clear();
-        let stash = workspace(1, 2, Some("__sidepanel"), false);
-        state.workspaces.insert(stash.id, stash.clone());
-        state.workspaces.insert(2, workspace(2, 1, None, true));
-        state.workspaces.insert(3, workspace(3, 3, None, false));
-        state.workspaces.insert(4, workspace(4, 4, None, false));
-        assert_eq!(state.stash_target_index(&stash), Some(4));
+        state.windows.insert(11, window(11, Some("browser"), 7));
+        state.windows.insert(42, window(42, Some("ticktick"), 7));
+        let mut floating = window(50, Some("dialog"), 7);
+        floating.is_floating = true;
+        state.windows.insert(50, floating);
+
+        assert_eq!(state.regular_tiled_window_id(7, Some(42)), Some(11));
+        assert!(state.is_regular_tiled_window_on(11, 7));
+        assert!(!state.is_regular_tiled_window_on(42, 7));
     }
 
     #[test]
-    fn stash_settles_immediately_above_the_bottom_empty_workspace() {
+    fn panel_only_workspace_is_redirected_to_the_focused_workspace() {
         let mut state = test_state();
-        let stash = workspace(1, 3, Some("__sidepanel"), false);
-        state.workspaces.insert(stash.id, stash.clone());
-        state.workspaces.insert(2, workspace(2, 1, None, true));
-        state.workspaces.insert(3, workspace(3, 2, None, false));
-        state.workspaces.insert(4, workspace(4, 4, None, false));
+        state.workspaces.insert(10, workspace(10, 3, None, false));
+        state.workspaces.insert(7, workspace(7, 1, None, true));
+        state.windows.insert(11, window(11, Some("browser"), 7));
+        state.windows.insert(42, window(42, Some("ticktick"), 10));
 
-        assert_eq!(state.stash_target_index(&stash), None);
+        assert_eq!(state.parking_target_workspace_id(Some(10)), Some(7));
+        assert_eq!(state.parking_target_workspace_id(Some(7)), Some(7));
+        assert!(state.workspace_has_only_panel_windows(10));
+        assert!(!state.workspace_has_only_panel_windows(7));
     }
 
     #[test]
@@ -1322,6 +1542,7 @@ mod tests {
             name: "obsidian".into(),
             window_id: 5,
             workspace_id: 10,
+            restore_window_id: None,
             auto_hide: true,
             side: Side::Right,
             margin: 16,

@@ -11,7 +11,6 @@ pub const EXAMPLE_CONFIG: &str = r#"# niri-side-panel
 # Both applications below are launched as Flatpaks.
 
 [general]
-stash_workspace = "__sidepanel"
 auto_hide_delay_ms = 180
 hide_on_null_focus = true
 hide_on_workspace_change = true
@@ -46,7 +45,10 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
-    pub stash_workspace: String,
+    /// Accepted only to migrate configurations from versions that used a
+    /// dedicated named parking workspace.
+    #[serde(default, rename = "stash_workspace")]
+    pub legacy_stash_workspace: Option<String>,
     pub auto_hide_delay_ms: u64,
     pub hide_on_null_focus: bool,
     pub hide_on_workspace_change: bool,
@@ -55,7 +57,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            stash_workspace: "__sidepanel".into(),
+            legacy_stash_workspace: None,
             auto_hide_delay_ms: 180,
             hide_on_null_focus: true,
             hide_on_workspace_change: true,
@@ -137,7 +139,12 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.general.stash_workspace.trim().is_empty() {
+        if self
+            .general
+            .legacy_stash_workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.trim().is_empty())
+        {
             bail!("general.stash_workspace cannot be empty");
         }
         if self.general.auto_hide_delay_ms > 5_000 {
@@ -221,6 +228,9 @@ mod tests {
     fn old_config_gets_floating_defaults() {
         let config: Config = toml::from_str(
             r#"
+            [general]
+            stash_workspace = "__sidepanel"
+
             [panels.notes]
             flatpak_id = "example.Notes"
             app_id = "^notes$"
@@ -231,6 +241,10 @@ mod tests {
         assert_eq!(panel.width, 0.60);
         assert_eq!(panel.height, 1.0);
         assert_eq!(panel.margin, 4);
+        assert_eq!(
+            config.general.legacy_stash_workspace.as_deref(),
+            Some("__sidepanel")
+        );
     }
 
     #[test]

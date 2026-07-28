@@ -1,20 +1,15 @@
 // The installer places this file at ~/.config/niri/niri-side-panel.kdl and
 // includes it from config.kdl.
 //
-// A named workspace stays alive while empty and gives the daemon a predictable
-// place to park the real application windows. The daemon moves it to the end
-// of its output so it does not consume workspace index 1.
-workspace "__sidepanel"
-
-// Prevent a newly launched panel application from flashing over the workspace
-// in use while the daemon waits for its window.
+// Panel applications open floating but do not steal focus. When hidden, the
+// daemon converts them to unfocused tiled columns to the right of the active
+// column on their last workspace.
 window-rule {
     match app-id=r#"(?i)^ticktick$"#
     match app-id=r#"(?i)^com\.ticktick\.TickTick$"#
     match app-id=r#"(?i)^obsidian$"#
     match app-id=r#"(?i)^md\.obsidian\.Obsidian$"#
 
-    open-on-workspace "__sidepanel"
     open-focused false
     open-floating true
     default-column-width { proportion 0.60; }
