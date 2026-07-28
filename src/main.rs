@@ -52,6 +52,9 @@ enum Command {
         /// Override automatic hiding for this opening.
         #[arg(long, action = ArgAction::Set)]
         auto_hide: Option<bool>,
+        /// Override the closing slide duration in milliseconds.
+        #[arg(long)]
+        close_animation_ms: Option<u64>,
     },
     /// Show and focus a panel.
     Show {
@@ -71,6 +74,9 @@ enum Command {
         /// Override automatic hiding for this opening.
         #[arg(long, action = ArgAction::Set)]
         auto_hide: Option<bool>,
+        /// Override the closing slide duration in milliseconds.
+        #[arg(long)]
+        close_animation_ms: Option<u64>,
     },
     /// Hide the visible panel.
     Hide,
@@ -140,6 +146,7 @@ async fn run() -> Result<()> {
                     margin,
                     side,
                     auto_hide,
+                    close_animation_ms,
                 } => ControlCommand::Toggle {
                     panel,
                     width,
@@ -147,6 +154,7 @@ async fn run() -> Result<()> {
                     margin,
                     side,
                     auto_hide,
+                    close_animation_ms,
                 },
                 Command::Show {
                     panel,
@@ -155,6 +163,7 @@ async fn run() -> Result<()> {
                     margin,
                     side,
                     auto_hide,
+                    close_animation_ms,
                 } => ControlCommand::Show {
                     panel,
                     width,
@@ -162,6 +171,7 @@ async fn run() -> Result<()> {
                     margin,
                     side,
                     auto_hide,
+                    close_animation_ms,
                 },
                 Command::Hide => ControlCommand::Hide,
                 Command::Status => ControlCommand::Status,

@@ -87,6 +87,17 @@ PluginSettings {
         leftIcon: "space_bar"
     }
 
+    SliderSetting {
+        settingKey: "closeAnimationMs"
+        label: "Closing animation"
+        description: "Time allowed for the panel to slide out before it is parked. Set to 0 to disable."
+        defaultValue: 260
+        minimum: 0
+        maximum: 600
+        unit: "ms"
+        leftIcon: "animation"
+    }
+
     ToggleSetting {
         settingKey: "autoHide"
         label: "Hide on focus loss"

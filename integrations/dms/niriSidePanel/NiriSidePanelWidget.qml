@@ -24,6 +24,7 @@ PluginComponent {
     readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 60) / 100
     readonly property real panelHeight: (pluginData.panelHeight ?? 100) / 100
     readonly property int panelMargin: pluginData.panelMargin ?? 4
+    readonly property int closeAnimationMs: pluginData.closeAnimationMs ?? 260
     readonly property bool autoHide: pluginData.autoHide ?? true
     readonly property bool showLabel: pluginData.showLabel ?? true
 
@@ -79,6 +80,7 @@ PluginComponent {
             "--height", String(panelHeight),
             "--margin", String(panelMargin),
             "--side", panelSide,
+            "--close-animation-ms", String(closeAnimationMs),
             "--auto-hide", autoHide ? "true" : "false"
         ], (stdout, exitCode) => {
             busy = false;

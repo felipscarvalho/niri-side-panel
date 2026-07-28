@@ -19,6 +19,7 @@ pub enum ControlCommand {
         margin: Option<u32>,
         side: Option<Side>,
         auto_hide: Option<bool>,
+        close_animation_ms: Option<u64>,
     },
     Show {
         panel: String,
@@ -27,6 +28,7 @@ pub enum ControlCommand {
         margin: Option<u32>,
         side: Option<Side>,
         auto_hide: Option<bool>,
+        close_animation_ms: Option<u64>,
     },
     Hide,
     Status,

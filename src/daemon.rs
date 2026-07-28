@@ -133,6 +133,18 @@ fn show_actions(
     actions
 }
 
+fn close_slide_action(window_id: u64, side: Side) -> Action {
+    let x = match side {
+        Side::Left => PositionChange::SetFixed(-100_000.0),
+        Side::Right => PositionChange::SetProportion(100.0),
+    };
+    Action::MoveFloatingWindow {
+        id: Some(window_id),
+        x,
+        y: PositionChange::AdjustFixed(0.0),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActivePanel {
     name: String,
@@ -140,6 +152,7 @@ struct ActivePanel {
     workspace_id: u64,
     restore_window_id: Option<u64>,
     auto_hide: bool,
+    close_animation_ms: u64,
     side: Side,
     margin: u32,
 }
@@ -153,6 +166,15 @@ struct PendingPanel {
     restore_window_id: Option<u64>,
     launched_at: Instant,
     show_when_ready: bool,
+}
+
+struct PanelOverrides {
+    width: Option<f64>,
+    height: Option<f64>,
+    margin: Option<u32>,
+    side: Option<Side>,
+    auto_hide: Option<bool>,
+    close_animation_ms: Option<u64>,
 }
 
 enum InternalEvent {
@@ -201,9 +223,17 @@ impl State {
                 margin,
                 side,
                 auto_hide,
+                close_animation_ms,
             } => {
-                self.toggle(&panel, width, height, margin, side, auto_hide)
-                    .await
+                let overrides = PanelOverrides {
+                    width,
+                    height,
+                    margin,
+                    side,
+                    auto_hide,
+                    close_animation_ms,
+                };
+                self.toggle(&panel, overrides).await
             }
             ControlCommand::Show {
                 panel,
@@ -212,9 +242,17 @@ impl State {
                 margin,
                 side,
                 auto_hide,
+                close_animation_ms,
             } => {
-                self.show(&panel, width, height, margin, side, auto_hide)
-                    .await
+                let overrides = PanelOverrides {
+                    width,
+                    height,
+                    margin,
+                    side,
+                    auto_hide,
+                    close_animation_ms,
+                };
+                self.show(&panel, overrides).await
             }
             ControlCommand::Hide => self.hide().await,
             ControlCommand::Status => return self.status(),
@@ -230,15 +268,7 @@ impl State {
         }
     }
 
-    async fn toggle(
-        &mut self,
-        panel: &str,
-        width: Option<f64>,
-        height: Option<f64>,
-        margin: Option<u32>,
-        side: Option<Side>,
-        auto_hide: Option<bool>,
-    ) -> Result<String> {
+    async fn toggle(&mut self, panel: &str, overrides: PanelOverrides) -> Result<String> {
         if self
             .active
             .as_ref()
@@ -252,48 +282,45 @@ impl State {
                 "{panel} launch canceled; the application will be parked on the current workspace"
             ));
         }
-        self.show(panel, width, height, margin, side, auto_hide)
-            .await
+        self.show(panel, overrides).await
     }
 
-    async fn show(
-        &mut self,
-        panel: &str,
-        width: Option<f64>,
-        height: Option<f64>,
-        margin: Option<u32>,
-        side: Option<Side>,
-        auto_hide: Option<bool>,
-    ) -> Result<String> {
+    async fn show(&mut self, panel: &str, overrides: PanelOverrides) -> Result<String> {
         let mut panel_config = self
             .config
             .panels
             .get(panel)
             .cloned()
             .with_context(|| format!("unknown panel: {panel}"))?;
-        if let Some(width) = width {
+        if let Some(width) = overrides.width {
             if !(0.15..=0.80).contains(&width) {
                 bail!("--width must be between 0.15 and 0.80");
             }
             panel_config.width = width;
         }
-        if let Some(height) = height {
+        if let Some(height) = overrides.height {
             if !(0.30..=1.0).contains(&height) {
                 bail!("--height must be between 0.30 and 1.0");
             }
             panel_config.height = height;
         }
-        if let Some(margin) = margin {
+        if let Some(margin) = overrides.margin {
             if margin > 200 {
                 bail!("--margin must be between 0 and 200");
             }
             panel_config.margin = margin;
         }
-        if let Some(side) = side {
+        if let Some(side) = overrides.side {
             panel_config.side = side;
         }
-        if let Some(auto_hide) = auto_hide {
+        if let Some(auto_hide) = overrides.auto_hide {
             panel_config.auto_hide = auto_hide;
+        }
+        if let Some(close_animation_ms) = overrides.close_animation_ms {
+            if close_animation_ms > 1_000 {
+                bail!("--close-animation-ms must be between 0 and 1000");
+            }
+            panel_config.close_animation_ms = close_animation_ms;
         }
         self.ensure_ready()?;
 
@@ -388,6 +415,7 @@ impl State {
             workspace_id,
             restore_window_id,
             auto_hide: panel.auto_hide,
+            close_animation_ms: panel.close_animation_ms,
             side: panel.side,
             margin: panel.margin,
         });
@@ -450,6 +478,22 @@ impl State {
             })
             .or_else(|| self.regular_tiled_window_id(target_workspace_id, Some(active.window_id)));
 
+        let animate_close = active.close_animation_ms > 0
+            && window.is_floating
+            && source_workspace_id == Some(target_workspace_id)
+            && self
+                .workspaces
+                .get(&target_workspace_id)
+                .is_some_and(|workspace| workspace.is_focused);
+        if animate_close && let Err(error) = self.animate_panel_close(active).await {
+            tracing::warn!(
+                panel = active.name,
+                window_id = active.window_id,
+                %error,
+                "could not animate panel closing; parking it immediately"
+            );
+        }
+
         self.park_window(
             active.window_id,
             source_workspace_id,
@@ -458,6 +502,14 @@ impl State {
             panel_had_focus,
         )
         .await
+    }
+
+    async fn animate_panel_close(&self, active: &ActivePanel) -> Result<()> {
+        let mut niri = NiriClient::connect().await?;
+        niri.action(close_slide_action(active.window_id, active.side))
+            .await?;
+        sleep(Duration::from_millis(active.close_animation_ms)).await;
+        Ok(())
     }
 
     async fn park_window(
@@ -1491,6 +1543,26 @@ mod tests {
     }
 
     #[test]
+    fn closing_slide_moves_the_panel_out_through_its_configured_edge() {
+        assert!(matches!(
+            close_slide_action(42, Side::Right),
+            Action::MoveFloatingWindow {
+                id: Some(42),
+                x: PositionChange::SetProportion(100.0),
+                y: PositionChange::AdjustFixed(0.0),
+            }
+        ));
+        assert!(matches!(
+            close_slide_action(42, Side::Left),
+            Action::MoveFloatingWindow {
+                id: Some(42),
+                x: PositionChange::SetFixed(-100_000.0),
+                y: PositionChange::AdjustFixed(0.0),
+            }
+        ));
+    }
+
+    #[test]
     fn left_panel_uses_a_fixed_edge_margin() {
         let mut state = test_state();
         let panel = state.config.panels.get_mut("ticktick").unwrap();
@@ -1616,6 +1688,7 @@ mod tests {
             workspace_id: 10,
             restore_window_id: None,
             auto_hide: true,
+            close_animation_ms: 260,
             side: Side::Right,
             margin: 16,
         });

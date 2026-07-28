@@ -125,6 +125,7 @@ As configurações do plugin no DMS controlam:
 - altura do painel;
 - margem da borda;
 - lado esquerdo ou direito;
+- duração da animação de fechamento;
 - auto-hide;
 - rótulo exibido na DankBar;
 - caminho do executável.
@@ -152,6 +153,7 @@ niri-side-panel toggle obsidian \
   --height 1.0 \
   --margin 4 \
   --side left \
+  --close-animation-ms 260 \
   --auto-hide false
 ```
 
@@ -201,6 +203,7 @@ height = 1.0
 margin = 4
 side = "right"
 auto_hide = true
+close_animation_ms = 260
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
@@ -210,6 +213,7 @@ height = 1.0
 margin = 4
 side = "right"
 auto_hide = true
+close_animation_ms = 260
 ```
 
 Depois de editar o arquivo instalado, rode:
@@ -217,6 +221,9 @@ Depois de editar o arquivo instalado, rode:
 ```sh
 niri-side-panel reload
 ```
+
+`close_animation_ms` define quanto tempo o painel usa para deslizar para fora
+antes de ser estacionado. Use `0` para desabilitar a animação.
 
 ## Limitações conhecidas
 

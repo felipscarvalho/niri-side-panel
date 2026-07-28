@@ -23,6 +23,7 @@ height = 1.0
 margin = 4
 side = "right"
 auto_hide = true
+close_animation_ms = 260
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
@@ -32,6 +33,7 @@ height = 1.0
 margin = 4
 side = "right"
 auto_hide = true
+close_animation_ms = 260
 "#;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -80,6 +82,8 @@ pub struct PanelConfig {
     pub side: Side,
     #[serde(default = "default_true")]
     pub auto_hide: bool,
+    #[serde(default = "default_close_animation_ms")]
+    pub close_animation_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
@@ -104,6 +108,10 @@ fn default_margin() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_close_animation_ms() -> u64 {
+    260
 }
 
 impl Config {
@@ -173,6 +181,9 @@ impl Config {
             if panel.margin > 200 {
                 bail!("panels.{name}.margin must be between 0 and 200");
             }
+            if panel.close_animation_ms > 1_000 {
+                bail!("panels.{name}.close_animation_ms must be between 0 and 1000");
+            }
         }
         Ok(())
     }
@@ -241,6 +252,7 @@ mod tests {
         assert_eq!(panel.width, 0.60);
         assert_eq!(panel.height, 1.0);
         assert_eq!(panel.margin, 4);
+        assert_eq!(panel.close_animation_ms, 260);
         assert_eq!(
             config.general.legacy_stash_workspace.as_deref(),
             Some("__sidepanel")
@@ -255,6 +267,14 @@ mod tests {
 
         let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
         config.panels.get_mut("obsidian").unwrap().margin = 201;
+        assert!(config.validate().is_err());
+
+        let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        config
+            .panels
+            .get_mut("obsidian")
+            .unwrap()
+            .close_animation_ms = 1_001;
         assert!(config.validate().is_err());
     }
 }

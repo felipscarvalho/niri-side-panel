@@ -13,6 +13,7 @@ height = 1.0
 margin = 4
 side = "right"
 auto_hide = true
+close_animation_ms = 260
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
@@ -22,3 +23,4 @@ height = 1.0
 margin = 4
 side = "right"
 auto_hide = true
+close_animation_ms = 260
