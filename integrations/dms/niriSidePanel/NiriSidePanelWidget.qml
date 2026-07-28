@@ -9,6 +9,7 @@ PluginComponent {
     id: root
 
     property string activePanel: ""
+    property var runningPanels: ({})
     property bool daemonOnline: false
     property bool busy: false
     property string errorText: ""
@@ -23,6 +24,7 @@ PluginComponent {
     readonly property string panelSide: pluginData.side || "right"
     readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 60) / 100
     readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 60) / 100
+    readonly property real discordWidth: (pluginData.discordWidth ?? 60) / 100
     readonly property real panelHeight: (pluginData.panelHeight ?? 100) / 100
     readonly property int panelMargin: pluginData.panelMargin ?? 4
     readonly property int closeAnimationMs: pluginData.closeAnimationMs ?? 260
@@ -30,7 +32,7 @@ PluginComponent {
     readonly property bool showLabel: pluginData.showLabel ?? true
 
     popoutWidth: 360
-    popoutHeight: 270
+    popoutHeight: 340
 
     Timer {
         interval: 2000
@@ -64,17 +66,27 @@ PluginComponent {
             daemonOnline = exitCode === 0;
             if (exitCode !== 0) {
                 activePanel = "";
+                runningPanels = ({});
                 return;
             }
             try {
                 const reply = JSON.parse(stdout);
                 activePanel = reply.data?.active || "";
+                const nextRunningPanels = {};
+                for (const panel of reply.data?.panels || [])
+                    nextRunningPanels[panel.name] = panel.running === true;
+                runningPanels = nextRunningPanels;
                 errorText = "";
             } catch (error) {
                 daemonOnline = false;
                 activePanel = "";
+                runningPanels = ({});
             }
         }, 3000);
+    }
+
+    function panelIsRunning(panel) {
+        return runningPanels[panel] === true;
     }
 
     function togglePanel(panel, width) {
@@ -108,6 +120,19 @@ PluginComponent {
                 ToastService.showError(stdout.trim() || "Could not hide the panel");
             refreshStatus();
         }, 5000);
+    }
+
+    function closeApplication(panel) {
+        busy = true;
+        errorText = "";
+        run(["--json", "close", panel], (stdout, exitCode) => {
+            busy = false;
+            if (exitCode !== 0) {
+                errorText = stdout.trim() || "Could not close " + panel;
+                ToastService.showError(errorText);
+            }
+            refreshStatus();
+        }, 10000);
     }
 
     component PanelButton: Rectangle {
@@ -163,18 +188,54 @@ PluginComponent {
             name: root.activePanel === button.panelName ? "close" : "chevron_right"
             size: 20
             color: root.activePanel === button.panelName ? Theme.primaryText : Theme.surfaceVariantText
-            anchors.right: parent.right
-            anchors.rightMargin: Theme.spacingL
+            anchors.right: closeApplicationButton.visible ? closeApplicationButton.left : parent.right
+            anchors.rightMargin: closeApplicationButton.visible ? Theme.spacingS : Theme.spacingL
             anchors.verticalCenter: parent.verticalCenter
         }
 
         MouseArea {
             id: mouse
-            anchors.fill: parent
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: closeApplicationButton.visible ? closeApplicationButton.left : parent.right
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             enabled: !root.busy
             onClicked: root.togglePanel(button.panelName, button.panelWidth)
+        }
+
+        Rectangle {
+            id: closeApplicationButton
+
+            visible: root.panelIsRunning(button.panelName)
+            width: 36
+            height: 36
+            radius: Theme.cornerRadius
+            color: closeApplicationMouse.containsMouse
+                ? Theme.withAlpha(Theme.error, 0.24)
+                : Theme.withAlpha(Theme.error, 0.10)
+            border.width: 1
+            border.color: Theme.withAlpha(Theme.error, 0.40)
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.spacingM
+            anchors.verticalCenter: parent.verticalCenter
+
+            DankIcon {
+                name: "power_settings_new"
+                size: 19
+                color: Theme.error
+                anchors.centerIn: parent
+            }
+
+            MouseArea {
+                id: closeApplicationMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                enabled: !root.busy
+                onClicked: root.closeApplication(button.panelName)
+            }
         }
     }
 
@@ -233,6 +294,13 @@ PluginComponent {
                     label: "Obsidian"
                     iconName: "edit_note"
                     panelWidth: root.obsidianWidth
+                }
+
+                PanelButton {
+                    panelName: "discord"
+                    label: "Discord"
+                    iconName: "forum"
+                    panelWidth: root.discordWidth
                 }
 
                 StyledText {

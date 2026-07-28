@@ -84,6 +84,8 @@ enum Command {
     },
     /// Hide the visible panel.
     Hide,
+    /// Close a panel application without focusing its window.
+    Close { panel: String },
     /// Show daemon and panel state.
     Status,
     /// Reload the daemon configuration.
@@ -181,6 +183,7 @@ async fn run() -> Result<()> {
                     close_animation_ms,
                 },
                 Command::Hide => ControlCommand::Hide { output },
+                Command::Close { panel } => ControlCommand::Close { panel },
                 Command::Status => ControlCommand::Status { output },
                 Command::Reload => ControlCommand::Reload,
                 Command::Daemon | Command::ValidateConfig | Command::PrintExampleConfig => {

@@ -35,6 +35,9 @@ pub enum ControlCommand {
     Hide {
         output: Option<String>,
     },
+    Close {
+        panel: String,
+    },
     Status {
         output: Option<String>,
     },

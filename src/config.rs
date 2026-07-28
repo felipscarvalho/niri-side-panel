@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 pub const EXAMPLE_CONFIG: &str = r#"# niri-side-panel
-# Both applications below are launched as Flatpaks.
+# All applications below are launched as Flatpaks.
 
 [general]
 auto_hide_delay_ms = 180
@@ -28,6 +28,17 @@ close_animation_ms = 260
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
+width = 0.60
+height = 1.0
+margin = 4
+side = "right"
+auto_hide = true
+close_animation_ms = 260
+
+[panels.discord]
+flatpak_id = "com.discordapp.Discord"
+app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"
+terminate_on_close = true
 width = 0.60
 height = 1.0
 margin = 4
@@ -72,6 +83,8 @@ impl Default for GeneralConfig {
 pub struct PanelConfig {
     pub flatpak_id: String,
     pub app_id: String,
+    #[serde(default)]
+    pub terminate_on_close: Option<bool>,
     #[serde(default = "default_width")]
     pub width: f64,
     #[serde(default = "default_height")]
@@ -199,6 +212,13 @@ impl Config {
     }
 }
 
+impl PanelConfig {
+    pub fn should_terminate_on_close(&self) -> bool {
+        self.terminate_on_close
+            .unwrap_or_else(|| self.flatpak_id == "com.discordapp.Discord")
+    }
+}
+
 pub fn default_config_path() -> Result<PathBuf> {
     if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
         return Ok(PathBuf::from(path)
@@ -225,6 +245,10 @@ mod tests {
         assert!(config.panel_matches("ticktick", Some("com.ticktick.TickTick")));
         assert!(config.panel_matches("obsidian", Some("Obsidian")));
         assert!(config.panel_matches("obsidian", Some("md.obsidian.Obsidian")));
+        assert!(config.panel_matches("discord", Some("discord")));
+        assert!(config.panel_matches("discord", Some("com.discordapp.Discord")));
+        assert_eq!(config.panels["discord"].terminate_on_close, Some(true));
+        assert!(config.panels["discord"].should_terminate_on_close());
         assert!(!config.panel_matches("ticktick", Some("obsidian")));
     }
 
@@ -253,10 +277,24 @@ mod tests {
         assert_eq!(panel.height, 1.0);
         assert_eq!(panel.margin, 4);
         assert_eq!(panel.close_animation_ms, 260);
+        assert_eq!(panel.terminate_on_close, None);
+        assert!(!panel.should_terminate_on_close());
         assert_eq!(
             config.general.legacy_stash_workspace.as_deref(),
             Some("__sidepanel")
         );
+    }
+
+    #[test]
+    fn discord_termination_default_is_backward_compatible_and_overridable() {
+        let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        let discord = config.panels.get_mut("discord").unwrap();
+
+        discord.terminate_on_close = None;
+        assert!(discord.should_terminate_on_close());
+
+        discord.terminate_on_close = Some(false);
+        assert!(!discord.should_terminate_on_close());
     }
 
     #[test]

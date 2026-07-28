@@ -150,6 +150,12 @@ fn close_slide_action(window_id: u64, side: Side) -> Action {
     }
 }
 
+fn close_application_action(window_id: u64) -> Action {
+    Action::CloseWindow {
+        id: Some(window_id),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActivePanel {
     name: String,
@@ -279,6 +285,7 @@ impl State {
             ControlCommand::Hide { output } => {
                 self.hide(output.as_deref(), HideTrigger::Explicit).await
             }
+            ControlCommand::Close { panel } => self.close_application(&panel).await,
             ControlCommand::Status { output } => return self.status(output.as_deref()),
             ControlCommand::Reload => self.reload().await,
         };
@@ -536,6 +543,72 @@ impl State {
         Ok(format!("panel {} closed", active.name))
     }
 
+    async fn close_application(&mut self, panel: &str) -> Result<String> {
+        self.ensure_ready()?;
+        let panel_config = self
+            .config
+            .panels
+            .get(panel)
+            .cloned()
+            .with_context(|| format!("unknown panel: {panel}"))?;
+        let terminate_on_close = panel_config.should_terminate_on_close();
+
+        let window = self
+            .find_panel_window(panel)
+            .cloned()
+            .with_context(|| format!("{panel} is not running"))?;
+        let active = self
+            .active
+            .values()
+            .find(|active| active.window_id == window.id)
+            .cloned();
+
+        if let Some(active) = &active
+            && self.panel_close_should_animate(active, &window, active.workspace_id)
+            && let Err(error) = self.animate_panel_close(active).await
+        {
+            tracing::warn!(
+                panel,
+                window_id = window.id,
+                %error,
+                "could not animate application closing"
+            );
+        }
+
+        if terminate_on_close {
+            self.terminate_flatpak(panel, &panel_config.flatpak_id)
+                .await?;
+        } else {
+            let mut niri = NiriClient::connect().await?;
+            niri.action(close_application_action(window.id)).await?;
+        }
+
+        let outputs = self
+            .active
+            .iter()
+            .filter(|(_, active)| active.window_id == window.id)
+            .map(|(output, _)| output.clone())
+            .collect::<Vec<_>>();
+        for output in outputs {
+            self.active.remove(&output);
+            self.begin_transition(&output);
+        }
+        self.pending.remove(panel);
+        self.parking_in_flight.remove(&window.id);
+
+        if terminate_on_close {
+            tracing::info!(
+                panel,
+                flatpak_id = panel_config.flatpak_id,
+                "Flatpak application terminated"
+            );
+            Ok(format!("application {panel} terminated"))
+        } else {
+            tracing::info!(panel, window_id = window.id, "application close requested");
+            Ok(format!("application {panel} close requested"))
+        }
+    }
+
     async fn hide_inner(&self, active: &ActivePanel, trigger: HideTrigger) -> Result<()> {
         let window = self
             .windows
@@ -681,6 +754,9 @@ impl State {
         let panel_name = name.to_owned();
         tokio::spawn(async move {
             match child.wait().await {
+                Ok(status) if status.code() == Some(137) => {
+                    tracing::debug!(panel = panel_name, "Flatpak process was terminated");
+                }
                 Ok(status) if !status.success() => {
                     tracing::warn!(panel = panel_name, %status, "Flatpak process failed");
                 }
@@ -690,6 +766,29 @@ impl State {
                 _ => {}
             }
         });
+        Ok(())
+    }
+
+    async fn terminate_flatpak(&self, name: &str, flatpak_id: &str) -> Result<()> {
+        let output = Command::new("flatpak")
+            .arg("kill")
+            .arg(flatpak_id)
+            .env_remove("LD_LIBRARY_PATH")
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .with_context(|| format!("could not execute `flatpak kill {flatpak_id}`"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                bail!(
+                    "could not terminate {name}: flatpak exited with {}",
+                    output.status
+                );
+            }
+            bail!("could not terminate {name}: {detail}");
+        }
         Ok(())
     }
 
@@ -1831,6 +1930,14 @@ mod tests {
                 x: PositionChange::SetFixed(-100_000.0),
                 y: PositionChange::AdjustFixed(0.0),
             }
+        ));
+    }
+
+    #[test]
+    fn closing_an_application_targets_its_window_without_focusing_it() {
+        assert!(matches!(
+            close_application_action(42),
+            Action::CloseWindow { id: Some(42) }
         ));
     }
 

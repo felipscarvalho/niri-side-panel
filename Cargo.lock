@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "niri-side-panel"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",

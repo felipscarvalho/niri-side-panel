@@ -66,6 +66,17 @@ PluginSettings {
     }
 
     SliderSetting {
+        settingKey: "discordWidth"
+        label: "Discord width"
+        description: "Percentage of the niri work area used by Discord."
+        defaultValue: 60
+        minimum: 20
+        maximum: 70
+        unit: "%"
+        leftIcon: "forum"
+    }
+
+    SliderSetting {
         settingKey: "panelHeight"
         label: "Panel height"
         description: "At 100%, match the active tiled window height and workspace gaps."

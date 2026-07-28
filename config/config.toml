@@ -1,4 +1,4 @@
-# TickTick and Obsidian are installed as Flatpaks.
+# TickTick, Obsidian, and Discord are installed as Flatpaks.
 
 [general]
 auto_hide_delay_ms = 180
@@ -18,6 +18,17 @@ close_animation_ms = 260
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
+width = 0.60
+height = 1.0
+margin = 4
+side = "right"
+auto_hide = true
+close_animation_ms = 260
+
+[panels.discord]
+flatpak_id = "com.discordapp.Discord"
+app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"
+terminate_on_close = true
 width = 0.60
 height = 1.0
 margin = 4

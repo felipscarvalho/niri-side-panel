@@ -49,6 +49,37 @@ if [[ ! -e "${config_target}" ]]; then
   install -Dm644 "${project_dir}/config/config.toml" "${config_target}"
 fi
 
+discord_config_added=false
+if ! grep -Eq '^[[:space:]]*\[panels\.discord\][[:space:]]*(#.*)?$' "${config_target}"; then
+  config_backup="${config_target}.bak.pre-discord"
+  config_tmp="$(mktemp "${config_target}.discord.XXXXXX")"
+  cp -p -- "${config_target}" "${config_tmp}"
+  printf '\n[panels.discord]\n' >> "${config_tmp}"
+  printf '%s\n' \
+    'flatpak_id = "com.discordapp.Discord"' \
+    'app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"' \
+    'terminate_on_close = true' \
+    'width = 0.60' \
+    'height = 1.0' \
+    'margin = 4' \
+    'side = "right"' \
+    'auto_hide = true' \
+    'close_animation_ms = 260' >> "${config_tmp}"
+
+  if "${project_dir}/target/release/niri-side-panel" \
+    --config "${config_tmp}" validate-config >/dev/null; then
+    if [[ ! -e "${config_backup}" ]]; then
+      cp -p -- "${config_target}" "${config_backup}"
+    fi
+    mv -- "${config_tmp}" "${config_target}"
+    discord_config_added=true
+  else
+    rm -f -- "${config_tmp}"
+    printf 'Could not add Discord because the migrated configuration is invalid.\n' >&2
+    exit 1
+  fi
+fi
+
 service_target="${config_home}/systemd/user/niri-side-panel.service"
 install -Dm644 \
   "${project_dir}/integrations/systemd/niri-side-panel.service" \
@@ -74,6 +105,9 @@ fi
 
 printf 'Installed binary: %s\n' "${HOME}/.local/bin/niri-side-panel"
 printf 'Config: %s\n' "${config_target}"
+if "${discord_config_added}"; then
+  printf 'Config migration: added Discord panel (backup: %s)\n' "${config_backup}"
+fi
 printf 'DMS plugin: %s\n' "${dms_target}"
 printf 'Niri integration: %s\n' "${niri_snippet_target}"
 if "${enable_service}"; then

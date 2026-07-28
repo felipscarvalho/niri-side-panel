@@ -1,8 +1,8 @@
 # niri-side-panel
 
 Um drawer para o niri que usa janelas reais de aplicativos. A janela do
-TickTick ou Obsidian aparece como um painel floating ancorado à direita ou à
-esquerda do workspace atual, sem redimensionar as janelas tiled.
+TickTick, Obsidian ou Discord aparece como um painel floating ancorado à direita
+ou à esquerda do workspace atual, sem redimensionar as janelas tiled.
 
 Ao fechar o painel, a aplicação permanece no último workspace, mas vira a
 última coluna tiled à direita, sem foco. O estado aberto/fechado é independente
@@ -23,9 +23,9 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 6. ao fechar, transforma o painel na última coluna tiled à direita e restaura
    imediatamente o foco anterior, sem deixar a viewport no painel.
 
-O daemon nunca encerra TickTick ou Obsidian. As aplicações continuam abertas no
-último workspace em que foram usadas, então as próximas aberturas são imediatas.
-Nenhum workspace especial é criado ou reservado.
+O daemon não encerra as aplicações ao esconder seus painéis. Elas continuam
+abertas no último workspace em que foram usadas, então as próximas aberturas são
+imediatas. Nenhum workspace especial é criado ou reservado.
 
 ## Requisitos
 
@@ -34,6 +34,7 @@ Nenhum workspace especial é criado ou reservado.
 - Flatpak;
 - TickTick `com.ticktick.TickTick`;
 - Obsidian `md.obsidian.Obsidian`;
+- Discord `com.discordapp.Discord`;
 - DMS 1.5 ou mais recente, somente para o widget opcional.
 
 Confira os Flatpaks:
@@ -41,6 +42,7 @@ Confira os Flatpaks:
 ```sh
 flatpak info com.ticktick.TickTick
 flatpak info md.obsidian.Obsidian
+flatpak info com.discordapp.Discord
 ```
 
 ## Instalação
@@ -52,6 +54,9 @@ habilita/inicia o serviço systemd do usuário:
 ```sh
 ./scripts/install.sh
 ```
+
+Ao atualizar uma instalação anterior, ele adiciona somente a seção
+`[panels.discord]` ausente e preserva um backup `config.toml.bak.pre-discord`.
 
 Ele instala:
 
@@ -90,6 +95,7 @@ as regras das janelas Flatpak e estes atalhos:
 |---|---|
 | `Mod+Ctrl+E` | alternar TickTick |
 | `Mod+Ctrl+D` | alternar Obsidian |
+| `Mod+Ctrl+C` | alternar Discord |
 | `Mod+Ctrl+Escape` | fechar qualquer painel |
 
 Para validar e recarregar manualmente:
@@ -118,13 +124,14 @@ dms restart
 ```
 
 Abra as configurações do DMS, habilite **Niri Side Panels** e adicione o widget
-à DankBar. O popout oferece botões para TickTick e Obsidian. Cada instância do
-widget usa o nome da sua própria tela e controla somente o painel daquele
-output.
+à DankBar. O popout oferece botões para TickTick, Obsidian e Discord. Cada
+instância do widget usa o nome da sua própria tela e controla somente o painel
+daquele output. Quando uma aplicação está aberta, o botão de energia ao lado do
+item solicita que o niri feche sua janela sem precisar focá-la primeiro.
 
 As configurações do plugin no DMS controlam:
 
-- largura independente para TickTick e Obsidian;
+- largura independente para TickTick, Obsidian e Discord;
 - altura do painel;
 - margem da borda;
 - lado esquerdo ou direito;
@@ -142,7 +149,9 @@ Os atalhos do niri continuam usando
 ```sh
 niri-side-panel toggle ticktick
 niri-side-panel toggle obsidian
+niri-side-panel toggle discord
 niri-side-panel hide
+niri-side-panel close obsidian
 niri-side-panel status
 niri-side-panel --json status
 niri-side-panel reload
@@ -231,6 +240,17 @@ margin = 4
 side = "right"
 auto_hide = true
 close_animation_ms = 260
+
+[panels.discord]
+flatpak_id = "com.discordapp.Discord"
+app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"
+terminate_on_close = true
+width = 0.60
+height = 1.0
+margin = 4
+side = "right"
+auto_hide = true
+close_animation_ms = 260
 ```
 
 Depois de editar o arquivo instalado, rode:
@@ -241,6 +261,10 @@ niri-side-panel reload
 
 `close_animation_ms` define quanto tempo o painel usa para deslizar para fora
 antes de ser estacionado. Use `0` para desabilitar a animação.
+
+`terminate_on_close = true` faz o botão de energia encerrar todas as instâncias
+do Flatpak com `flatpak kill`. Essa opção vem habilitada para o Discord porque
+fechar apenas sua janela mantém o processo ativo na bandeja.
 
 ## Limitações conhecidas
 
@@ -258,7 +282,7 @@ antes de ser estacionado. Use `0` para desabilitar a animação.
   inteira visível.
 - O matcher escolhe a janela mais recentemente usada quando uma aplicação
   possui várias janelas com o mesmo `app_id`.
-- TickTick e Obsidian podem ficar abertos ao mesmo tempo em outputs diferentes.
+- Painéis diferentes podem ficar abertos ao mesmo tempo em outputs diferentes.
   Uma mesma janela não pode existir simultaneamente em duas telas; chamar o
   mesmo painel em outro output move-o para a nova tela.
 - Uma atualização futura do protocolo IPC do niri pode exigir atualizar a
