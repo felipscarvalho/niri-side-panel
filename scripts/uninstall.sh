@@ -2,14 +2,19 @@
 set -euo pipefail
 
 purge_config=false
+remove_niri_integration=true
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --purge)
       purge_config=true
       ;;
+    --keep-niri-integration)
+      remove_niri_integration=false
+      ;;
     -h|--help)
-      printf 'Usage: %s [--purge]\n' "$0"
+      printf 'Usage: %s [--purge] [--keep-niri-integration]\n' "$0"
       printf '  --purge  Also remove the user configuration.\n'
+      printf '  --keep-niri-integration  Keep the niri KDL include and snippet.\n'
       exit 0
       ;;
     *)
@@ -36,6 +41,11 @@ config_target="${config_home}/niri-side-panel"
 service_target="${config_home}/systemd/user/niri-side-panel.service"
 dms_target="${config_home}/DankMaterialShell/plugins/niriSidePanel"
 runtime_socket="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/niri-side-panel.sock"
+project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ -x "${binary_target}" ]]; then
+  "${binary_target}" hide >/dev/null 2>&1 || true
+fi
 
 if command -v systemctl >/dev/null; then
   systemctl --user disable --now niri-side-panel.service 2>/dev/null || true
@@ -43,6 +53,10 @@ fi
 
 if command -v pkill >/dev/null; then
   pkill -x -u "$(id -u)" niri-side-panel 2>/dev/null || true
+fi
+
+if "${remove_niri_integration}"; then
+  "${project_dir}/scripts/configure-niri.sh" --remove
 fi
 
 if [[ -S "${runtime_socket}" ]]; then
@@ -91,9 +105,9 @@ else
   printf 'Preserved configuration: %s\n' "${config_target}"
 fi
 
-niri_config="${config_home}/niri/config.kdl"
-if [[ -f "${niri_config}" ]] && grep -qE 'niri-side-panel|__sidepanel' "${niri_config}"; then
-  printf 'Warning: niri-side-panel entries remain in %s. Remove them manually and reload niri.\n' "${niri_config}" >&2
+if "${remove_niri_integration}"; then
+  printf 'Niri integration: removed\n'
+else
+  printf 'Niri integration: preserved\n'
 fi
-
-printf 'Restart DMS after removing the niri configuration entries: dms restart\n'
+printf 'Restart DMS to finish removing the plugin: dms restart\n'

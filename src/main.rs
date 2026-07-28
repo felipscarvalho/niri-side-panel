@@ -40,6 +40,12 @@ enum Command {
         /// Override the configured width (fraction of the work area).
         #[arg(long)]
         width: Option<f64>,
+        /// Override the configured height (fraction of the work area).
+        #[arg(long)]
+        height: Option<f64>,
+        /// Override the configured side margin in logical pixels.
+        #[arg(long)]
+        margin: Option<u32>,
         /// Override the configured side.
         #[arg(long)]
         side: Option<Side>,
@@ -53,6 +59,12 @@ enum Command {
         /// Override the configured width (fraction of the work area).
         #[arg(long)]
         width: Option<f64>,
+        /// Override the configured height (fraction of the work area).
+        #[arg(long)]
+        height: Option<f64>,
+        /// Override the configured side margin in logical pixels.
+        #[arg(long)]
+        margin: Option<u32>,
         /// Override the configured side.
         #[arg(long)]
         side: Option<Side>,
@@ -124,22 +136,30 @@ async fn run() -> Result<()> {
                 Command::Toggle {
                     panel,
                     width,
+                    height,
+                    margin,
                     side,
                     auto_hide,
                 } => ControlCommand::Toggle {
                     panel,
                     width,
+                    height,
+                    margin,
                     side,
                     auto_hide,
                 },
                 Command::Show {
                     panel,
                     width,
+                    height,
+                    margin,
                     side,
                     auto_hide,
                 } => ControlCommand::Show {
                     panel,
                     width,
+                    height,
+                    margin,
                     side,
                     auto_hide,
                 },

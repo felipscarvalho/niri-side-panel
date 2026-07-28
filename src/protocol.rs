@@ -15,12 +15,16 @@ pub enum ControlCommand {
     Toggle {
         panel: String,
         width: Option<f64>,
+        height: Option<f64>,
+        margin: Option<u32>,
         side: Option<Side>,
         auto_hide: Option<bool>,
     },
     Show {
         panel: String,
         width: Option<f64>,
+        height: Option<f64>,
+        margin: Option<u32>,
         side: Option<Side>,
         auto_hide: Option<bool>,
     },

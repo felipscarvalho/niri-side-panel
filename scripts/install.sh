@@ -2,13 +2,17 @@
 set -euo pipefail
 
 enable_service=true
+configure_niri=true
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-enable-service)
       enable_service=false
       ;;
+    --no-configure-niri)
+      configure_niri=false
+      ;;
     -h|--help)
-      printf 'Usage: %s [--no-enable-service]\n' "$0"
+      printf 'Usage: %s [--no-enable-service] [--no-configure-niri]\n' "$0"
       exit 0
       ;;
     *)
@@ -54,6 +58,15 @@ dms_target="${config_home}/DankMaterialShell/plugins/niriSidePanel"
 mkdir -p "${dms_target}"
 cp -a "${project_dir}/integrations/dms/niriSidePanel/." "${dms_target}/"
 
+niri_snippet_target="${config_home}/niri/niri-side-panel.kdl"
+if "${configure_niri}"; then
+  "${project_dir}/scripts/configure-niri.sh"
+else
+  install -Dm644 \
+    "${project_dir}/integrations/niri/config.kdl" \
+    "${niri_snippet_target}"
+fi
+
 if "${enable_service}"; then
   systemctl --user daemon-reload
   systemctl --user enable --now niri-side-panel.service
@@ -62,16 +75,15 @@ fi
 printf 'Installed binary: %s\n' "${HOME}/.local/bin/niri-side-panel"
 printf 'Config: %s\n' "${config_target}"
 printf 'DMS plugin: %s\n' "${dms_target}"
+printf 'Niri integration: %s\n' "${niri_snippet_target}"
 if "${enable_service}"; then
   printf 'Systemd service: enabled and started\n'
 else
   printf 'Systemd service: installed but not enabled\n'
 fi
-printf 'Next: merge integrations/niri/config.kdl into your niri config, then reload niri.\n'
-
-niri_config="${config_home}/niri/config.kdl"
-if [[ -f "${niri_config}" ]] \
-  && grep -qE 'spawn-at-startup "niri-side-panel"|spawn "niri-side-panel"' "${niri_config}"; then
-  printf 'Warning: legacy niri-side-panel commands were found in %s.\n' "${niri_config}" >&2
-  printf 'Replace them with the current integrations/niri/config.kdl entries.\n' >&2
+if "${configure_niri}"; then
+  printf 'Niri config: migrated and managed include enabled\n'
+else
+  printf 'Next: include "niri-side-panel.kdl" from %s and reload niri.\n' \
+    "${config_home}/niri/config.kdl"
 fi

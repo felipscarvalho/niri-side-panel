@@ -6,7 +6,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use niri_ipc::{Action, Event, SizeChange, Window, Workspace, WorkspaceReferenceArg};
+use niri_ipc::{
+    Action, Event, PositionChange, Request, Response, SizeChange, Window, Workspace,
+    WorkspaceReferenceArg,
+};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -21,10 +24,70 @@ use crate::protocol::{self, ControlCommand, ControlReply};
 const TRANSITION_GRACE: Duration = Duration::from_millis(800);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone)]
-struct RestoreWindow {
-    id: u64,
-    width: f64,
+fn ipc_percent(fraction: f64) -> f64 {
+    fraction * 100.0
+}
+
+fn right_panel_x(output_width: f64, actual_width: f64, margin: u32) -> f64 {
+    (output_width - actual_width - f64::from(margin)).max(0.0)
+}
+
+fn show_actions(
+    panel: &PanelConfig,
+    window_id: u64,
+    workspace_id: u64,
+    workspace_height: Option<i32>,
+) -> Vec<Action> {
+    let horizontal_position = match panel.side {
+        Side::Left => PositionChange::SetFixed(f64::from(panel.margin)),
+        Side::Right => PositionChange::SetProportion(ipc_percent(1.0 - panel.width)),
+    };
+    let match_workspace_height = panel.height == 1.0 && workspace_height.is_some();
+    let vertical_position = if match_workspace_height {
+        PositionChange::SetFixed(f64::from(panel.margin))
+    } else {
+        PositionChange::SetProportion(ipc_percent((1.0 - panel.height) / 2.0))
+    };
+    let height_change = if let Some(height) = workspace_height.filter(|_| panel.height == 1.0) {
+        SizeChange::SetFixed(height)
+    } else {
+        SizeChange::SetProportion(ipc_percent(panel.height))
+    };
+
+    let mut actions = vec![
+        Action::MoveWindowToWorkspace {
+            window_id: Some(window_id),
+            reference: WorkspaceReferenceArg::Id(workspace_id),
+            focus: false,
+        },
+        Action::MoveWindowToFloating {
+            id: Some(window_id),
+        },
+        Action::SetWindowWidth {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(ipc_percent(panel.width)),
+        },
+        Action::SetWindowHeight {
+            id: Some(window_id),
+            change: height_change,
+        },
+        Action::MoveFloatingWindow {
+            id: Some(window_id),
+            x: horizontal_position,
+            y: vertical_position,
+        },
+    ];
+
+    if panel.side == Side::Right && panel.margin > 0 {
+        actions.push(Action::MoveFloatingWindow {
+            id: Some(window_id),
+            x: PositionChange::AdjustFixed(-f64::from(panel.margin)),
+            y: PositionChange::AdjustFixed(0.0),
+        });
+    }
+
+    actions.push(Action::FocusWindow { id: window_id });
+    actions
 }
 
 #[derive(Debug, Clone)]
@@ -32,8 +95,9 @@ struct ActivePanel {
     name: String,
     window_id: u64,
     workspace_id: u64,
-    restore: Option<RestoreWindow>,
     auto_hide: bool,
+    side: Side,
+    margin: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +105,7 @@ struct PendingPanel {
     name: String,
     config: PanelConfig,
     workspace_id: u64,
-    restore: Option<RestoreWindow>,
+    workspace_height: Option<i32>,
     launched_at: Instant,
     show_when_ready: bool,
 }
@@ -86,15 +150,25 @@ impl State {
             ControlCommand::Toggle {
                 panel,
                 width,
+                height,
+                margin,
                 side,
                 auto_hide,
-            } => self.toggle(&panel, width, side, auto_hide).await,
+            } => {
+                self.toggle(&panel, width, height, margin, side, auto_hide)
+                    .await
+            }
             ControlCommand::Show {
                 panel,
                 width,
+                height,
+                margin,
                 side,
                 auto_hide,
-            } => self.show(&panel, width, side, auto_hide).await,
+            } => {
+                self.show(&panel, width, height, margin, side, auto_hide)
+                    .await
+            }
             ControlCommand::Hide => self.hide().await,
             ControlCommand::Status => return self.status(),
             ControlCommand::Reload => self.reload().await,
@@ -113,6 +187,8 @@ impl State {
         &mut self,
         panel: &str,
         width: Option<f64>,
+        height: Option<f64>,
+        margin: Option<u32>,
         side: Option<Side>,
         auto_hide: Option<bool>,
     ) -> Result<String> {
@@ -129,13 +205,16 @@ impl State {
                 "{panel} launch canceled; the application will finish starting in the parking workspace"
             ));
         }
-        self.show(panel, width, side, auto_hide).await
+        self.show(panel, width, height, margin, side, auto_hide)
+            .await
     }
 
     async fn show(
         &mut self,
         panel: &str,
         width: Option<f64>,
+        height: Option<f64>,
+        margin: Option<u32>,
         side: Option<Side>,
         auto_hide: Option<bool>,
     ) -> Result<String> {
@@ -150,6 +229,18 @@ impl State {
                 bail!("--width must be between 0.15 and 0.80");
             }
             panel_config.width = width;
+        }
+        if let Some(height) = height {
+            if !(0.30..=1.0).contains(&height) {
+                bail!("--height must be between 0.30 and 1.0");
+            }
+            panel_config.height = height;
+        }
+        if let Some(margin) = margin {
+            if margin > 200 {
+                bail!("--margin must be between 0 and 200");
+            }
+            panel_config.margin = margin;
         }
         if let Some(side) = side {
             panel_config.side = side;
@@ -172,13 +263,7 @@ impl State {
             .focused_workspace()
             .map(|workspace| workspace.id)
             .context("niri did not report a focused workspace")?;
-        let restore = self
-            .active
-            .as_ref()
-            .and_then(|active| active.restore.clone())
-            .or_else(|| {
-                self.focused_restore_window(self.active.as_ref().map(|active| active.window_id))
-            });
+        let workspace_height = self.workspace_tiled_height(workspace_id);
 
         for pending in self.pending.values_mut() {
             pending.show_when_ready = false;
@@ -189,15 +274,21 @@ impl State {
 
         if let Some(window) = self.find_panel_window(panel).cloned() {
             self.pending.remove(panel);
-            self.place_panel(panel, &panel_config, window.id, workspace_id, restore)
-                .await?;
+            self.place_panel(
+                panel,
+                &panel_config,
+                window.id,
+                workspace_id,
+                workspace_height,
+            )
+            .await?;
             return Ok(format!("panel {panel} opened"));
         }
 
         if let Some(pending) = self.pending.get_mut(panel) {
             pending.config = panel_config;
             pending.workspace_id = workspace_id;
-            pending.restore = restore;
+            pending.workspace_height = workspace_height;
             pending.show_when_ready = true;
         } else {
             self.launch_flatpak(panel, &panel_config).await?;
@@ -207,7 +298,7 @@ impl State {
                     name: panel.into(),
                     config: panel_config,
                     workspace_id,
-                    restore,
+                    workspace_height,
                     launched_at: Instant::now(),
                     show_when_ready: true,
                 },
@@ -224,7 +315,7 @@ impl State {
         panel: &PanelConfig,
         window_id: u64,
         workspace_id: u64,
-        restore: Option<RestoreWindow>,
+        workspace_height: Option<i32>,
     ) -> Result<()> {
         if !self.workspaces.contains_key(&workspace_id) {
             bail!("the target workspace no longer exists");
@@ -232,44 +323,17 @@ impl State {
 
         self.begin_transition();
         let mut niri = NiriClient::connect().await?;
-
-        niri.action(Action::MoveWindowToWorkspace {
-            window_id: Some(window_id),
-            reference: WorkspaceReferenceArg::Id(workspace_id),
-            focus: false,
-        })
-        .await?;
-        niri.action(Action::MoveWindowToTiling {
-            id: Some(window_id),
-        })
-        .await?;
-        niri.action(Action::FocusWindow { id: window_id }).await?;
-        match panel.side {
-            Side::Left => niri.action(Action::MoveColumnToFirst {}).await?,
-            Side::Right => niri.action(Action::MoveColumnToLast {}).await?,
+        for action in show_actions(panel, window_id, workspace_id, workspace_height) {
+            niri.action(action).await?;
         }
-        niri.action(Action::SetWindowWidth {
-            id: Some(window_id),
-            change: SizeChange::SetProportion(panel.width),
-        })
-        .await?;
-
-        if let Some(main) = &restore
-            && self.windows.contains_key(&main.id)
-        {
-            niri.action(Action::FocusWindow { id: main.id }).await?;
-            niri.action(Action::ExpandColumnToAvailableWidth {}).await?;
-        }
-
-        niri.action(Action::FocusWindow { id: window_id }).await?;
-        niri.action(Action::CenterVisibleColumns {}).await?;
 
         self.active = Some(ActivePanel {
             name: name.into(),
             window_id,
             workspace_id,
-            restore,
             auto_hide: panel.auto_hide,
+            side: panel.side,
+            margin: panel.margin,
         });
         self.pending.remove(name);
         tracing::info!(panel = name, window_id, workspace_id, "panel opened");
@@ -305,10 +369,6 @@ impl State {
     }
 
     async fn hide_inner(&self, active: &ActivePanel) -> Result<()> {
-        let panel_had_focus = self
-            .windows
-            .get(&active.window_id)
-            .is_some_and(|window| window.is_focused);
         let mut niri = NiriClient::connect().await?;
         niri.action(Action::MoveWindowToWorkspace {
             window_id: Some(active.window_id),
@@ -316,20 +376,6 @@ impl State {
             focus: false,
         })
         .await?;
-
-        if let Some(main) = &active.restore
-            && self.windows.contains_key(&main.id)
-        {
-            niri.action(Action::SetWindowWidth {
-                id: Some(main.id),
-                change: SizeChange::SetFixed(main.width.round() as i32),
-            })
-            .await?;
-            if panel_had_focus {
-                niri.action(Action::FocusWindow { id: main.id }).await?;
-                niri.action(Action::CenterVisibleColumns {}).await?;
-            }
-        }
         Ok(())
     }
 
@@ -447,24 +493,6 @@ impl State {
         })
     }
 
-    fn focused_restore_window(&self, except: Option<u64>) -> Option<RestoreWindow> {
-        let window = self
-            .windows
-            .values()
-            .find(|window| window.is_focused && Some(window.id) != except)
-            .or_else(|| {
-                let active_window_id = self.focused_workspace()?.active_window_id?;
-                if Some(active_window_id) == except {
-                    return None;
-                }
-                self.windows.get(&active_window_id)
-            })?;
-        Some(RestoreWindow {
-            id: window.id,
-            width: window.layout.tile_size.0,
-        })
-    }
-
     fn find_panel_window(&self, panel: &str) -> Option<&Window> {
         self.windows
             .values()
@@ -479,6 +507,30 @@ impl State {
             })
     }
 
+    fn workspace_tiled_height(&self, workspace_id: u64) -> Option<i32> {
+        let active_window_id = self
+            .workspaces
+            .get(&workspace_id)
+            .and_then(|workspace| workspace.active_window_id);
+
+        self.windows
+            .values()
+            .filter(|window| {
+                window.workspace_id == Some(workspace_id)
+                    && !window.is_floating
+                    && !self.is_configured_panel_window(window)
+            })
+            .max_by_key(|window| {
+                (
+                    Some(window.id) == active_window_id,
+                    window.is_focused,
+                    window.layout.tile_size.1.round() as i64,
+                )
+            })
+            .map(|window| window.layout.tile_size.1.round() as i32)
+            .filter(|height| *height > 0)
+    }
+
     fn is_configured_panel_window(&self, window: &Window) -> bool {
         self.config
             .panels
@@ -491,6 +543,24 @@ impl State {
             .values()
             .filter(|workspace| workspace.id != stash.id && workspace.output == stash.output)
             .min_by_key(|workspace| (!workspace.is_active, workspace.idx))
+    }
+
+    fn stash_target_index(&self, stash: &Workspace) -> Option<usize> {
+        let last_index = self
+            .workspaces
+            .values()
+            .filter(|workspace| workspace.output == stash.output)
+            .map(|workspace| workspace.idx)
+            .max()?;
+
+        // A non-empty named workspace normally settles immediately above niri's
+        // mandatory empty workspace. Index 1 is always moved once, including
+        // the two-workspace startup case.
+        if stash.idx == 1 || stash.idx.saturating_add(1) < last_index {
+            Some(usize::from(last_index))
+        } else {
+            None
+        }
     }
 
     fn foreign_stash_window_ids(&self, stash_id: u64) -> Vec<u64> {
@@ -510,30 +580,36 @@ impl State {
             return Ok(());
         };
 
-        let replacement = self
-            .replacement_workspace(&stash)
-            .cloned()
-            .context("the parking workspace has no neighboring workspace on its output")?;
-
         let foreign_windows = self.foreign_stash_window_ids(stash.id);
+        let target_index = self.stash_target_index(&stash);
 
-        if foreign_windows.is_empty() && !stash.is_active {
+        if foreign_windows.is_empty() && !stash.is_active && target_index.is_none() {
             return Ok(());
         }
 
+        let replacement = if !foreign_windows.is_empty() || stash.is_active {
+            Some(
+                self.replacement_workspace(&stash)
+                    .cloned()
+                    .context("the parking workspace has no neighboring workspace on its output")?,
+            )
+        } else {
+            None
+        };
         let original_focused_workspace = self.focused_workspace().map(|workspace| workspace.id);
         let mut niri = NiriClient::connect().await?;
 
         for window_id in &foreign_windows {
             niri.action(Action::MoveWindowToWorkspace {
                 window_id: Some(*window_id),
-                reference: WorkspaceReferenceArg::Id(replacement.id),
+                reference: WorkspaceReferenceArg::Id(replacement.as_ref().unwrap().id),
                 focus: false,
             })
             .await?;
         }
 
         if stash.is_active {
+            let replacement = replacement.as_ref().unwrap();
             niri.action(Action::FocusWorkspace {
                 reference: WorkspaceReferenceArg::Id(replacement.id),
             })
@@ -549,9 +625,20 @@ impl State {
             }
         }
 
+        if let Some(index) = target_index {
+            niri.action(Action::MoveWorkspaceToIndex {
+                index,
+                reference: Some(WorkspaceReferenceArg::Name(
+                    self.config.general.stash_workspace.clone(),
+                )),
+            })
+            .await?;
+        }
+
         tracing::info!(
             workspace = self.config.general.stash_workspace,
             moved_windows = foreign_windows.len(),
+            target_index,
             "parking workspace reserved"
         );
         Ok(())
@@ -560,6 +647,71 @@ impl State {
     fn begin_transition(&mut self) {
         self.auto_hide_generation = self.auto_hide_generation.wrapping_add(1);
         self.suppress_auto_hide_until = Instant::now() + TRANSITION_GRACE;
+    }
+
+    fn active_panel_should_clear(&self, closed_window: Option<u64>) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if closed_window == Some(active.window_id) {
+            return true;
+        }
+        if Instant::now() < self.suppress_auto_hide_until {
+            return false;
+        }
+        !self
+            .windows
+            .get(&active.window_id)
+            .is_some_and(|window| window.workspace_id == Some(active.workspace_id))
+    }
+
+    async fn correct_active_panel_position(&self, changed_window: Option<u64>) -> Result<()> {
+        let Some(active) = &self.active else {
+            return Ok(());
+        };
+        if changed_window != Some(active.window_id) || active.side != Side::Right {
+            return Ok(());
+        }
+        let Some(window) = self.windows.get(&active.window_id) else {
+            return Ok(());
+        };
+        let Some((current_x, _)) = window.layout.tile_pos_in_workspace_view else {
+            return Ok(());
+        };
+        let output_name = self
+            .workspaces
+            .get(&active.workspace_id)
+            .and_then(|workspace| workspace.output.as_deref())
+            .context("the visible panel workspace has no output")?;
+
+        let mut niri = NiriClient::connect().await?;
+        let Response::Outputs(outputs) = niri.request(Request::Outputs).await? else {
+            bail!("niri returned an unexpected response while reading outputs");
+        };
+        let output_width = outputs
+            .get(output_name)
+            .and_then(|output| output.logical)
+            .map(|logical| f64::from(logical.width))
+            .with_context(|| format!("niri did not report logical geometry for {output_name}"))?;
+        let target_x = right_panel_x(output_width, window.layout.tile_size.0, active.margin);
+
+        if (current_x - target_x).abs() <= 1.0 {
+            return Ok(());
+        }
+
+        niri.action(Action::MoveFloatingWindow {
+            id: Some(active.window_id),
+            x: PositionChange::SetFixed(target_x),
+            y: PositionChange::AdjustFixed(0.0),
+        })
+        .await?;
+        tracing::debug!(
+            panel = active.name,
+            current_x,
+            target_x,
+            "corrected floating panel position for its actual width"
+        );
+        Ok(())
     }
 
     fn schedule_hide(&mut self, force: bool) {
@@ -632,6 +784,23 @@ impl State {
             Event::WorkspaceActivated { id, focused } if *focused => Some(*id),
             _ => None,
         };
+        let closed_window = match &event {
+            Event::WindowClosed { id } => Some(*id),
+            _ => None,
+        };
+        let geometry_changed_window = match &event {
+            Event::WindowOpenedOrChanged { window } => Some(window.id),
+            Event::WindowLayoutsChanged { changes } if changes.len() == 1 => {
+                changes.first().map(|(id, _)| *id)
+            }
+            Event::WindowLayoutsChanged { changes } => self.active.as_ref().and_then(|active| {
+                changes
+                    .iter()
+                    .any(|(id, _)| *id == active.window_id)
+                    .then_some(active.window_id)
+            }),
+            _ => None,
+        };
 
         self.apply_niri_event(event);
 
@@ -639,21 +808,23 @@ impl State {
             tracing::warn!(%error, "failed to reserve the parking workspace");
         }
 
-        if let Some(active) = &self.active {
-            let panel_is_still_visible = self
-                .windows
-                .get(&active.window_id)
-                .is_some_and(|window| window.workspace_id == Some(active.workspace_id));
-            if !panel_is_still_visible {
-                tracing::info!(panel = active.name, "panel window was closed or moved");
-                self.active = None;
-            }
+        if self.active_panel_should_clear(closed_window)
+            && let Some(active) = self.active.take()
+        {
+            tracing::info!(panel = active.name, "panel window was closed or moved");
         }
 
         if !self.pending.is_empty()
             && let Err(error) = self.try_place_pending().await
         {
             tracing::warn!(%error, "failed to open panel waiting for its window");
+        }
+
+        if let Err(error) = self
+            .correct_active_panel_position(geometry_changed_window)
+            .await
+        {
+            tracing::warn!(%error, "failed to correct floating panel position");
         }
 
         if let Some(focused_id) = focus_change {
@@ -695,7 +866,7 @@ impl State {
                 &pending.config,
                 window_id,
                 pending.workspace_id,
-                pending.restore,
+                pending.workspace_height,
             )
             .await
         } else {
@@ -991,5 +1162,177 @@ mod tests {
         state.windows.insert(4, window(4, None, 10));
 
         assert_eq!(state.foreign_stash_window_ids(10), vec![3]);
+    }
+
+    #[test]
+    fn floating_actions_use_ipc_percentages_and_never_tile_or_maximize() {
+        let state = test_state();
+        let panel = &state.config.panels["obsidian"];
+        let actions = show_actions(panel, 42, 7, Some(1033));
+
+        assert!(matches!(
+            actions[0],
+            Action::MoveWindowToWorkspace {
+                window_id: Some(42),
+                reference: WorkspaceReferenceArg::Id(7),
+                focus: false,
+            }
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::MoveWindowToFloating { id: Some(42) }
+        ));
+        assert!(matches!(
+            actions[2],
+            Action::SetWindowWidth {
+                id: Some(42),
+                change: SizeChange::SetProportion(value),
+            } if value == 60.0
+        ));
+        assert!(matches!(
+            actions[3],
+            Action::SetWindowHeight {
+                id: Some(42),
+                change: SizeChange::SetFixed(1033),
+            }
+        ));
+        assert!(matches!(
+            actions[4],
+            Action::MoveFloatingWindow {
+                id: Some(42),
+                x: PositionChange::SetProportion(value),
+                y: PositionChange::SetFixed(4.0),
+            } if value == 40.0
+        ));
+        assert!(matches!(
+            actions.last(),
+            Some(Action::FocusWindow { id: 42 })
+        ));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::MoveWindowToTiling { .. }
+                | Action::ToggleWindowFloating { .. }
+                | Action::FullscreenWindow { .. }
+                | Action::MaximizeColumn {}
+                | Action::MaximizeWindowToEdges { .. }
+                | Action::ExpandColumnToAvailableWidth {}
+                | Action::CenterVisibleColumns {}
+        )));
+    }
+
+    #[test]
+    fn left_panel_uses_a_fixed_edge_margin() {
+        let mut state = test_state();
+        let panel = state.config.panels.get_mut("ticktick").unwrap();
+        panel.side = Side::Left;
+        panel.margin = 24;
+
+        let actions = show_actions(panel, 42, 7, Some(1033));
+        assert!(matches!(
+            actions[4],
+            Action::MoveFloatingWindow {
+                x: PositionChange::SetFixed(value),
+                ..
+            } if value == 24.0
+        ));
+        assert_eq!(actions.len(), 6);
+    }
+
+    #[test]
+    fn right_position_uses_the_actual_client_constrained_width() {
+        assert_eq!(right_panel_x(1920.0, 921.0, 16), 983.0);
+        assert_eq!(right_panel_x(800.0, 900.0, 16), 0.0);
+    }
+
+    #[test]
+    fn full_height_matches_the_active_tiled_window() {
+        let mut state = test_state();
+        let mut workspace = workspace(7, 1, None, true);
+        workspace.active_window_id = Some(20);
+        state.workspaces.insert(7, workspace);
+
+        let mut normal = window(20, Some("browser"), 7);
+        normal.layout.tile_size.1 = 1033.0;
+        state.windows.insert(20, normal);
+
+        let mut floating = window(21, Some("dialog"), 7);
+        floating.is_floating = true;
+        floating.layout.tile_size.1 = 700.0;
+        state.windows.insert(21, floating);
+
+        assert_eq!(state.workspace_tiled_height(7), Some(1033));
+    }
+
+    #[test]
+    fn full_height_falls_back_to_the_work_area_without_a_tiled_window() {
+        let state = test_state();
+        let panel = &state.config.panels["obsidian"];
+        let actions = show_actions(panel, 42, 7, None);
+
+        assert!(matches!(
+            actions[3],
+            Action::SetWindowHeight {
+                change: SizeChange::SetProportion(100.0),
+                ..
+            }
+        ));
+        assert!(matches!(
+            actions[4],
+            Action::MoveFloatingWindow {
+                y: PositionChange::SetProportion(0.0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stash_is_moved_from_first_or_from_above_regular_workspaces() {
+        let mut state = test_state();
+        let stash = workspace(1, 1, Some("__sidepanel"), false);
+        state.workspaces.insert(stash.id, stash.clone());
+        state.workspaces.insert(2, workspace(2, 2, None, true));
+        state.workspaces.insert(3, workspace(3, 3, None, false));
+        assert_eq!(state.stash_target_index(&stash), Some(3));
+
+        state.workspaces.clear();
+        let stash = workspace(1, 2, Some("__sidepanel"), false);
+        state.workspaces.insert(stash.id, stash.clone());
+        state.workspaces.insert(2, workspace(2, 1, None, true));
+        state.workspaces.insert(3, workspace(3, 3, None, false));
+        state.workspaces.insert(4, workspace(4, 4, None, false));
+        assert_eq!(state.stash_target_index(&stash), Some(4));
+    }
+
+    #[test]
+    fn stash_settles_immediately_above_the_bottom_empty_workspace() {
+        let mut state = test_state();
+        let stash = workspace(1, 3, Some("__sidepanel"), false);
+        state.workspaces.insert(stash.id, stash.clone());
+        state.workspaces.insert(2, workspace(2, 1, None, true));
+        state.workspaces.insert(3, workspace(3, 2, None, false));
+        state.workspaces.insert(4, workspace(4, 4, None, false));
+
+        assert_eq!(state.stash_target_index(&stash), None);
+    }
+
+    #[test]
+    fn transition_events_cannot_clear_the_visible_panel_state() {
+        let mut state = test_state();
+        state.active = Some(ActivePanel {
+            name: "obsidian".into(),
+            window_id: 5,
+            workspace_id: 10,
+            auto_hide: true,
+            side: Side::Right,
+            margin: 16,
+        });
+        state.windows.insert(5, window(5, Some("obsidian"), 99));
+
+        state.suppress_auto_hide_until = Instant::now() + Duration::from_secs(1);
+        assert!(!state.active_panel_should_clear(None));
+
+        state.suppress_auto_hide_until = Instant::now() - Duration::from_secs(1);
+        assert!(state.active_panel_should_clear(None));
+        assert!(state.active_panel_should_clear(Some(5)));
     }
 }

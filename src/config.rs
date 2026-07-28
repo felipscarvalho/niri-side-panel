@@ -19,14 +19,18 @@ hide_on_workspace_change = true
 [panels.ticktick]
 flatpak_id = "com.ticktick.TickTick"
 app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
-width = 0.34
+width = 0.60
+height = 1.0
+margin = 4
 side = "right"
 auto_hide = true
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
-width = 0.40
+width = 0.60
+height = 1.0
+margin = 4
 side = "right"
 auto_hide = true
 "#;
@@ -66,13 +70,17 @@ pub struct PanelConfig {
     pub app_id: String,
     #[serde(default = "default_width")]
     pub width: f64,
+    #[serde(default = "default_height")]
+    pub height: f64,
+    #[serde(default = "default_margin")]
+    pub margin: u32,
     #[serde(default)]
     pub side: Side,
     #[serde(default = "default_true")]
     pub auto_hide: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Side {
     Left,
@@ -81,7 +89,15 @@ pub enum Side {
 }
 
 fn default_width() -> f64 {
-    0.36
+    0.60
+}
+
+fn default_height() -> f64 {
+    1.0
+}
+
+fn default_margin() -> u32 {
+    4
 }
 
 fn default_true() -> bool {
@@ -144,6 +160,12 @@ impl Config {
             if !(0.15..=0.80).contains(&panel.width) {
                 bail!("panels.{name}.width must be between 0.15 and 0.80");
             }
+            if !(0.30..=1.0).contains(&panel.height) {
+                bail!("panels.{name}.height must be between 0.30 and 1.0");
+            }
+            if panel.margin > 200 {
+                bail!("panels.{name}.margin must be between 0 and 200");
+            }
         }
         Ok(())
     }
@@ -192,6 +214,33 @@ mod tests {
     fn rejects_bad_width() {
         let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
         config.panels.get_mut("ticktick").unwrap().width = 0.95;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn old_config_gets_floating_defaults() {
+        let config: Config = toml::from_str(
+            r#"
+            [panels.notes]
+            flatpak_id = "example.Notes"
+            app_id = "^notes$"
+            "#,
+        )
+        .unwrap();
+        let panel = &config.panels["notes"];
+        assert_eq!(panel.width, 0.60);
+        assert_eq!(panel.height, 1.0);
+        assert_eq!(panel.margin, 4);
+    }
+
+    #[test]
+    fn rejects_bad_floating_geometry() {
+        let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        config.panels.get_mut("obsidian").unwrap().height = 0.20;
+        assert!(config.validate().is_err());
+
+        let mut config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        config.panels.get_mut("obsidian").unwrap().margin = 201;
         assert!(config.validate().is_err());
     }
 }

@@ -9,13 +9,17 @@ hide_on_workspace_change = true
 [panels.ticktick]
 flatpak_id = "com.ticktick.TickTick"
 app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
-width = 0.34
+width = 0.60
+height = 1.0
+margin = 4
 side = "right"
 auto_hide = true
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
-width = 0.40
+width = 0.60
+height = 1.0
+margin = 4
 side = "right"
 auto_hide = true

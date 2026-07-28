@@ -20,8 +20,10 @@ PluginComponent {
         ? defaultBinaryPath
         : configuredBinaryPath
     readonly property string panelSide: pluginData.side || "right"
-    readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 34) / 100
-    readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 40) / 100
+    readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 60) / 100
+    readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 60) / 100
+    readonly property real panelHeight: (pluginData.panelHeight ?? 100) / 100
+    readonly property int panelMargin: pluginData.panelMargin ?? 4
     readonly property bool autoHide: pluginData.autoHide ?? true
     readonly property bool showLabel: pluginData.showLabel ?? true
 
@@ -74,6 +76,8 @@ PluginComponent {
             "toggle",
             panel,
             "--width", String(width),
+            "--height", String(panelHeight),
+            "--margin", String(panelMargin),
             "--side", panelSide,
             "--auto-hide", autoHide ? "true" : "false"
         ], (stdout, exitCode) => {
@@ -199,7 +203,7 @@ PluginComponent {
         PopoutComponent {
             headerText: "Side panels"
             detailsText: root.daemonOnline
-                ? "Real application windows managed by niri"
+                ? "Floating application panels managed by niri"
                 : "Daemon offline — start niri-side-panel daemon"
             showCloseButton: true
 

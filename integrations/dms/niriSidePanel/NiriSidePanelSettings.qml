@@ -35,7 +35,7 @@ PluginSettings {
     SelectionSetting {
         settingKey: "side"
         label: "Panel side"
-        description: "Place the application column on this side."
+        description: "Anchor the floating application panel to this side."
         options: [
             { label: "Right", value: "right" },
             { label: "Left", value: "left" }
@@ -47,7 +47,7 @@ PluginSettings {
         settingKey: "ticktickWidth"
         label: "TickTick width"
         description: "Percentage of the niri work area used by TickTick."
-        defaultValue: 34
+        defaultValue: 60
         minimum: 20
         maximum: 70
         unit: "%"
@@ -58,11 +58,33 @@ PluginSettings {
         settingKey: "obsidianWidth"
         label: "Obsidian width"
         description: "Percentage of the niri work area used by Obsidian."
-        defaultValue: 40
+        defaultValue: 60
         minimum: 20
         maximum: 70
         unit: "%"
         leftIcon: "edit_note"
+    }
+
+    SliderSetting {
+        settingKey: "panelHeight"
+        label: "Panel height"
+        description: "At 100%, match the active tiled window height and workspace gaps."
+        defaultValue: 100
+        minimum: 50
+        maximum: 100
+        unit: "%"
+        leftIcon: "height"
+    }
+
+    SliderSetting {
+        settingKey: "panelMargin"
+        label: "Edge margin"
+        description: "Distance from the workspace edges in logical pixels."
+        defaultValue: 4
+        minimum: 0
+        maximum: 64
+        unit: "px"
+        leftIcon: "space_bar"
     }
 
     ToggleSetting {

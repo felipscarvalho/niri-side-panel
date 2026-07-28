@@ -1,8 +1,9 @@
-// Merge these entries into ~/.config/niri/config.kdl.
+// The installer places this file at ~/.config/niri/niri-side-panel.kdl and
+// includes it from config.kdl.
 //
 // A named workspace stays alive while empty and gives the daemon a predictable
-// place to park the real application windows. Add `open-on-output "eDP-1"`
-// inside it if you want to pin the parking workspace to one output.
+// place to park the real application windows. The daemon moves it to the end
+// of its output so it does not consume workspace index 1.
 workspace "__sidepanel"
 
 // Prevent a newly launched panel application from flashing over the workspace
@@ -15,7 +16,10 @@ window-rule {
 
     open-on-workspace "__sidepanel"
     open-focused false
-    open-floating false
+    open-floating true
+    default-column-width { proportion 0.60; }
+    default-window-height { proportion 1.0; }
+    default-floating-position x=4 y=4 relative-to="top-right"
 }
 
 binds {

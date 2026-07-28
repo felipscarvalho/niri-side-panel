@@ -1,14 +1,12 @@
 # niri-side-panel
 
-Um drawer para o niri que usa janelas reais de aplicativos. O painel não é uma
-layer-shell sobreposta: a janela do TickTick ou Obsidian entra como uma coluna
-tiled à direita (ou à esquerda), e a janela que já estava em uso ocupa o espaço
-restante.
+Um drawer para o niri que usa janelas reais de aplicativos. A janela do
+TickTick ou Obsidian aparece como um painel floating ancorado à direita ou à
+esquerda do workspace atual, sem redimensionar as janelas tiled.
 
 Ao fechar o painel, a aplicação é movida para o workspace nomeado
-`__sidepanel`, e a largura anterior da janela principal é restaurada. Clicar em
-outra janela, no desktop ou mudar de workspace também fecha o painel quando
-`auto_hide` está habilitado.
+`__sidepanel`. Clicar em outra janela, no desktop ou mudar de workspace também
+fecha o painel quando `auto_hide` está habilitado.
 
 ## Como funciona
 
@@ -19,11 +17,13 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 2. localiza a janela pelo `app_id`;
 3. inicia o Flatpak quando a aplicação ainda não está aberta;
 4. move a janela do workspace de estacionamento para o workspace focado;
-5. transforma-a em tiled, posiciona a coluna e ajusta as larguras;
+5. transforma-a em floating, aplica largura e altura e a ancora na borda;
 6. quando o foco sai, estaciona a janela novamente.
 
 O daemon nunca encerra TickTick ou Obsidian. As aplicações continuam abertas no
 workspace de estacionamento, então as próximas aberturas são imediatas.
+O workspace de estacionamento é mantido no fim da lista do seu monitor, sem
+ocupar o índice 1.
 
 ## Requisitos
 
@@ -44,8 +44,8 @@ flatpak info md.obsidian.Obsidian
 ## Instalação
 
 O instalador compila o binário, cria a configuração inicial sem sobrescrever
-uma existente, instala o plugin local do DMS e habilita/inicia o serviço
-systemd do usuário:
+uma existente, instala o plugin local do DMS, migra a integração do niri e
+habilita/inicia o serviço systemd do usuário:
 
 ```sh
 ./scripts/install.sh
@@ -56,7 +56,12 @@ Ele instala:
 - binário em `~/.local/bin/niri-side-panel`;
 - configuração em `~/.config/niri-side-panel/config.toml`;
 - plugin em `~/.config/DankMaterialShell/plugins/niriSidePanel`;
+- integração em `~/.config/niri/niri-side-panel.kdl`;
 - unit file em `~/.config/systemd/user/niri-side-panel.service`.
+
+Antes de alterar `config.kdl`, o instalador cria um backup, remove somente
+entradas conhecidas das versões anteriores e valida o resultado com
+`niri validate`. Se a validação falhar, o arquivo original é restaurado.
 
 Para apenas instalar o serviço sem habilitá-lo:
 
@@ -64,14 +69,20 @@ Para apenas instalar o serviço sem habilitá-lo:
 ./scripts/install.sh --no-enable-service
 ```
 
+Para instalar o snippet KDL sem alterar o `config.kdl` principal:
+
+```sh
+./scripts/install.sh --no-configure-niri
+```
+
 Os atalhos e o widget DMS usam o caminho absoluto do executável e não dependem
 de `~/.local/bin` estar no `PATH` da sessão gráfica.
 
-### Configuração obrigatória do niri
+### Atalhos do niri
 
-Mescle [integrations/niri/config.kdl](integrations/niri/config.kdl) no seu
-`~/.config/niri/config.kdl`. O trecho cria o workspace de estacionamento,
-regras para as duas janelas Flatpak e adiciona estes atalhos:
+O instalador inclui automaticamente
+[integrations/niri/config.kdl](integrations/niri/config.kdl). O arquivo cria o
+workspace de estacionamento, as regras das janelas Flatpak e estes atalhos:
 
 | Atalho | Ação |
 |---|---|
@@ -79,7 +90,7 @@ regras para as duas janelas Flatpak e adiciona estes atalhos:
 | `Mod+Ctrl+O` | alternar Obsidian |
 | `Mod+Ctrl+Escape` | fechar qualquer painel |
 
-Valide e recarregue:
+Para validar e recarregar manualmente:
 
 ```sh
 niri validate
@@ -93,17 +104,8 @@ systemctl --user status niri-side-panel.service
 niri-side-panel --json status
 ```
 
-Em uma atualização, o instalador encerra uma instância antiga do daemon antes
-de iniciar a nova versão pelo systemd.
-
-Ao atualizar da versão `0.1.0`, remova estas entradas antigas do niri:
-
-- `spawn-at-startup "niri-side-panel" "daemon"`;
-- atalhos que executem apenas `"niri-side-panel"` sem caminho absoluto;
-- `Mod+Shift+T`, que entra em conflito com os binds gerados pelo DMS.
-
-Em seguida, mescle novamente o arquivo KDL atual, que usa `Mod+Ctrl` e resolve o
-executável por `$HOME/.local/bin`.
+Em uma atualização, o instalador encerra uma instância antiga do daemon, migra
+os snippets legados e inicia a nova versão pelo systemd.
 
 ### Integração com Dank Material Shell
 
@@ -119,6 +121,8 @@ Abra as configurações do DMS, habilite **Niri Side Panels** e adicione o widge
 As configurações do plugin no DMS controlam:
 
 - largura independente para TickTick e Obsidian;
+- altura do painel;
+- margem da borda;
 - lado esquerdo ou direito;
 - auto-hide;
 - rótulo exibido na DankBar;
@@ -143,7 +147,9 @@ Também é possível sobrescrever propriedades por chamada:
 
 ```sh
 niri-side-panel toggle obsidian \
-  --width 0.45 \
+  --width 0.60 \
+  --height 1.0 \
+  --margin 4 \
   --side left \
   --auto-hide false
 ```
@@ -157,7 +163,7 @@ RUST_LOG=niri_side_panel=debug niri-side-panel daemon
 ## Desinstalação
 
 O desinstalador encerra o daemon, desabilita o serviço systemd e remove o
-binário, o unit file e o plugin DMS:
+binário, o unit file, o plugin DMS e a integração gerenciada do niri:
 
 ```sh
 ./scripts/uninstall.sh
@@ -170,13 +176,10 @@ configuração:
 ./scripts/uninstall.sh --purge
 ```
 
-As entradas do `config.kdl` do niri não são alteradas automaticamente. Remova o
-workspace `__sidepanel`, as regras de janela e os três atalhos; depois execute:
+Para manter o snippet e o include do niri:
 
 ```sh
-niri validate
-niri msg action load-config-file
-dms restart
+./scripts/uninstall.sh --keep-niri-integration
 ```
 
 ## Configuração
@@ -193,14 +196,18 @@ hide_on_workspace_change = true
 [panels.ticktick]
 flatpak_id = "com.ticktick.TickTick"
 app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
-width = 0.34
+width = 0.60
+height = 1.0
+margin = 4
 side = "right"
 auto_hide = true
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
-width = 0.40
+width = 0.60
+height = 1.0
+margin = 4
 side = "right"
 auto_hide = true
 ```
@@ -213,9 +220,15 @@ niri-side-panel reload
 
 ## Limitações conhecidas
 
-- `__sidepanel` é um workspace nomeado normal e aparece no overview do niri. O
-  niri ainda não expõe um workspace scratchpad oculto. O daemon impede que ele
-  permaneça ativo e move janelas não configuradas para um workspace normal.
+- `__sidepanel` é um workspace nomeado normal e ainda aparece no fim do
+  overview. O niri não expõe um workspace scratchpad oculto. O daemon impede
+  que ele permaneça ativo, move janelas não configuradas para um workspace
+  normal e o reposiciona quando a topologia muda.
+- Com `height = 1.0`, o daemon usa a altura da janela tiled ativa como
+  referência. Assim, o painel respeita os mesmos gaps superiores e inferiores
+  do workspace. Aplicações ainda podem impor um tamanho mínimo; o daemon usa a
+  largura real informada pelo niri para preservar a margem e manter a janela
+  inteira visível.
 - O matcher escolhe a janela mais recentemente usada quando uma aplicação
   possui várias janelas com o mesmo `app_id`.
 - Uma atualização futura do protocolo IPC do niri pode exigir atualizar a
