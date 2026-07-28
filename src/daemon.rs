@@ -571,13 +571,7 @@ impl State {
                 .get(&target_workspace_id)
                 .is_some_and(|workspace| workspace.is_focused);
 
-        let animate_close = active.close_animation_ms > 0
-            && window.is_floating
-            && source_workspace_id == Some(target_workspace_id)
-            && self
-                .workspaces
-                .get(&target_workspace_id)
-                .is_some_and(|workspace| workspace.is_focused);
+        let animate_close = self.panel_close_should_animate(active, window, target_workspace_id);
         if animate_close && let Err(error) = self.animate_panel_close(active).await {
             tracing::warn!(
                 panel = active.name,
@@ -596,6 +590,24 @@ impl State {
             focus_tiling_before_park,
         )
         .await
+    }
+
+    fn panel_close_should_animate(
+        &self,
+        active: &ActivePanel,
+        window: &Window,
+        target_workspace_id: u64,
+    ) -> bool {
+        active.close_animation_ms > 0
+            && window.is_floating
+            && window.workspace_id == Some(target_workspace_id)
+            // A panel remains visible when its output loses global focus.
+            // Animate it as long as its workspace is still active on that
+            // output, including when the panel is moving to another screen.
+            && self
+                .workspaces
+                .get(&target_workspace_id)
+                .is_some_and(|workspace| workspace.is_active)
     }
 
     async fn animate_panel_close(&self, active: &ActivePanel) -> Result<()> {
@@ -1820,6 +1832,32 @@ mod tests {
                 y: PositionChange::AdjustFixed(0.0),
             }
         ));
+    }
+
+    #[test]
+    fn closing_animation_runs_on_an_active_but_unfocused_output() {
+        let mut state = test_state();
+        state
+            .workspaces
+            .insert(7, workspace_on(7, 1, None, "eDP-1", true, false));
+        let mut panel_window = window(42, Some("obsidian"), 7);
+        panel_window.is_floating = true;
+        let active = ActivePanel {
+            name: "obsidian".into(),
+            output_name: "eDP-1".into(),
+            window_id: 42,
+            workspace_id: 7,
+            restore_window_id: None,
+            auto_hide: true,
+            close_animation_ms: 260,
+            side: Side::Right,
+            margin: 4,
+        };
+
+        assert!(state.panel_close_should_animate(&active, &panel_window, 7));
+
+        state.workspaces.get_mut(&7).unwrap().is_active = false;
+        assert!(!state.panel_close_should_animate(&active, &panel_window, 7));
     }
 
     #[test]
