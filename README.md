@@ -4,8 +4,8 @@ Um drawer para o niri que usa janelas reais de aplicativos. A janela do
 TickTick ou Obsidian aparece como um painel floating ancorado à direita ou à
 esquerda do workspace atual, sem redimensionar as janelas tiled.
 
-Ao fechar o painel, a aplicação permanece no último workspace, mas vira uma
-coluna tiled sem foco à direita da janela em uso. Clicar em outra janela, no
+Ao fechar o painel, a aplicação permanece no último workspace, mas vira a
+última coluna tiled à direita, sem foco. Clicar em outra janela, no
 desktop ou mudar de workspace também fecha o painel quando `auto_hide` está
 habilitado.
 
@@ -19,8 +19,8 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 3. inicia o Flatpak quando a aplicação ainda não está aberta;
 4. move a janela para o workspace focado;
 5. transforma-a em floating, aplica largura e altura e a ancora na borda;
-6. ao fechar, devolve primeiro o foco à janela anterior e transforma o painel
-   em uma coluna tiled à direita, sem rolar a viewport.
+6. ao fechar, transforma o painel na última coluna tiled à direita e restaura
+   imediatamente o foco anterior, sem deixar a viewport no painel.
 
 O daemon nunca encerra TickTick ou Obsidian. As aplicações continuam abertas no
 último workspace em que foram usadas, então as próximas aberturas são imediatas.

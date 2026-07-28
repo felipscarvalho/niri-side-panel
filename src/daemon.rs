@@ -36,21 +36,11 @@ fn park_actions(
     window_id: u64,
     source_workspace_id: Option<u64>,
     target_workspace_id: u64,
+    insertion_anchor_id: Option<u64>,
     focus_target_id: Option<u64>,
     panel_had_focus: bool,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
-
-    // Give focus back before converting the panel. niri inserts an unfocused
-    // floating window immediately to the right of the active tiled column
-    // without scrolling the workspace view.
-    if panel_had_focus {
-        if let Some(id) = focus_target_id {
-            actions.push(Action::FocusWindow { id });
-        } else {
-            actions.push(Action::FocusWindowPrevious {});
-        }
-    }
 
     if source_workspace_id != Some(target_workspace_id) {
         actions.push(Action::MoveWindowToWorkspace {
@@ -60,9 +50,28 @@ fn park_actions(
         });
     }
 
+    // niri inserts an unfocused floating window immediately to the right of
+    // the active tiled column. Temporarily make the rightmost column active so
+    // the panel is appended to the workspace, then restore the user's focus.
+    if let Some(id) = insertion_anchor_id {
+        actions.push(Action::FocusWindow { id });
+    } else if panel_had_focus {
+        if let Some(id) = focus_target_id {
+            actions.push(Action::FocusWindow { id });
+        } else {
+            actions.push(Action::FocusWindowPrevious {});
+        }
+    }
+
     actions.push(Action::MoveWindowToTiling {
         id: Some(window_id),
     });
+
+    if let (Some(anchor_id), Some(focus_id)) = (insertion_anchor_id, focus_target_id)
+        && anchor_id != focus_id
+    {
+        actions.push(Action::FocusWindow { id: focus_id });
+    }
     actions
 }
 
@@ -429,16 +438,17 @@ impl State {
             .or(source_workspace_id)
             .context("the active panel is not attached to a workspace")?;
         let panel_had_focus = window.is_focused;
-        let focus_target_id = panel_had_focus
-            .then(|| {
+        let focus_target_id = self
+            .windows
+            .values()
+            .find(|window| window.is_focused && window.id != active.window_id)
+            .map(|window| window.id)
+            .or_else(|| {
                 active
                     .restore_window_id
                     .filter(|id| self.is_regular_tiled_window_on(*id, target_workspace_id))
-                    .or_else(|| {
-                        self.regular_tiled_window_id(target_workspace_id, Some(active.window_id))
-                    })
             })
-            .flatten();
+            .or_else(|| self.regular_tiled_window_id(target_workspace_id, Some(active.window_id)));
 
         self.park_window(
             active.window_id,
@@ -458,11 +468,21 @@ impl State {
         focus_target_id: Option<u64>,
         panel_had_focus: bool,
     ) -> Result<()> {
+        // Selecting a column on an inactive workspace would switch the user's
+        // view. In that case, retain niri's last active insertion point for the
+        // workspace and keep the close operation invisible.
+        let insertion_anchor_id = self
+            .workspaces
+            .get(&target_workspace_id)
+            .is_some_and(|workspace| workspace.is_focused)
+            .then(|| self.rightmost_tiled_window_id(target_workspace_id, Some(window_id)))
+            .flatten();
         let mut niri = NiriClient::connect().await?;
         for action in park_actions(
             window_id,
             source_workspace_id,
             target_workspace_id,
+            insertion_anchor_id,
             focus_target_id,
             panel_had_focus,
         ) {
@@ -471,8 +491,9 @@ impl State {
         tracing::debug!(
             window_id,
             target_workspace_id,
+            insertion_anchor_id,
             focus_target_id,
-            "panel parked as an unfocused tiled column"
+            "panel parked as the rightmost unfocused tiled column"
         );
         Ok(())
     }
@@ -662,6 +683,32 @@ impl State {
                 )
             })
             .map(|window| window.id)
+    }
+
+    fn rightmost_tiled_window_id(
+        &self,
+        workspace_id: u64,
+        except_window_id: Option<u64>,
+    ) -> Option<u64> {
+        self.windows
+            .values()
+            .filter(|window| {
+                Some(window.id) != except_window_id
+                    && window.workspace_id == Some(workspace_id)
+                    && !window.is_floating
+            })
+            .filter_map(|window| {
+                let (column_idx, _) = window.layout.pos_in_scrolling_layout?;
+                let timestamp = window.focus_timestamp;
+                Some((
+                    window,
+                    column_idx,
+                    timestamp.map_or(0, |value| value.secs),
+                    timestamp.map_or(0, |value| value.nanos),
+                ))
+            })
+            .max_by_key(|(_, column_idx, secs, nanos)| (*column_idx, *secs, *nanos))
+            .map(|(window, _, _, _)| window.id)
     }
 
     fn legacy_stash_name(&self) -> &str {
@@ -1343,30 +1390,34 @@ mod tests {
     }
 
     #[test]
-    fn parking_restores_focus_before_converting_the_panel_to_tiled() {
-        let actions = park_actions(42, Some(7), 7, Some(11), true);
+    fn parking_uses_the_rightmost_column_as_its_insertion_anchor() {
+        let actions = park_actions(42, Some(7), 7, Some(19), Some(11), true);
 
-        assert!(matches!(actions[0], Action::FocusWindow { id: 11 }));
+        assert!(matches!(actions[0], Action::FocusWindow { id: 19 }));
         assert!(matches!(
             actions[1],
             Action::MoveWindowToTiling { id: Some(42) }
         ));
-        assert_eq!(actions.len(), 2);
+        assert!(matches!(actions[2], Action::FocusWindow { id: 11 }));
+        assert_eq!(actions.len(), 3);
     }
 
     #[test]
-    fn parking_after_focus_already_changed_does_not_move_focus() {
-        let actions = park_actions(42, Some(7), 7, Some(11), false);
+    fn parking_does_not_restore_focus_when_the_anchor_is_already_the_target() {
+        let actions = park_actions(42, Some(7), 7, Some(11), Some(11), true);
 
         assert!(matches!(
             actions.as_slice(),
-            [Action::MoveWindowToTiling { id: Some(42) }]
+            [
+                Action::FocusWindow { id: 11 },
+                Action::MoveWindowToTiling { id: Some(42) }
+            ]
         ));
     }
 
     #[test]
     fn legacy_workspace_migration_never_follows_the_panel() {
-        let actions = park_actions(42, Some(10), 7, Some(11), false);
+        let actions = park_actions(42, Some(10), 7, None, Some(11), false);
 
         assert!(matches!(
             actions[0],
@@ -1380,6 +1431,7 @@ mod tests {
             actions[1],
             Action::MoveWindowToTiling { id: Some(42) }
         ));
+        assert_eq!(actions.len(), 2);
     }
 
     #[test]
@@ -1519,6 +1571,26 @@ mod tests {
         assert_eq!(state.regular_tiled_window_id(7, Some(42)), Some(11));
         assert!(state.is_regular_tiled_window_on(11, 7));
         assert!(!state.is_regular_tiled_window_on(42, 7));
+    }
+
+    #[test]
+    fn parking_anchor_is_the_last_tiled_column() {
+        let mut state = test_state();
+        state.workspaces.insert(7, workspace(7, 1, None, true));
+
+        let mut first = window(11, Some("browser"), 7);
+        first.layout.pos_in_scrolling_layout = Some((1, 1));
+        state.windows.insert(11, first);
+
+        let mut last = window(19, Some("terminal"), 7);
+        last.layout.pos_in_scrolling_layout = Some((4, 1));
+        state.windows.insert(19, last);
+
+        let mut floating_panel = window(42, Some("ticktick"), 7);
+        floating_panel.is_floating = true;
+        state.windows.insert(42, floating_panel);
+
+        assert_eq!(state.rightmost_tiled_window_id(7, Some(42)), Some(19));
     }
 
     #[test]

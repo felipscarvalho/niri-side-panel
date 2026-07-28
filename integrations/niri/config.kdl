@@ -2,8 +2,8 @@
 // includes it from config.kdl.
 //
 // Panel applications open floating but do not steal focus. When hidden, the
-// daemon converts them to unfocused tiled columns to the right of the active
-// column on their last workspace.
+// daemon converts them to the rightmost unfocused tiled columns on their last
+// workspace.
 window-rule {
     match app-id=r#"(?i)^ticktick$"#
     match app-id=r#"(?i)^com\.ticktick\.TickTick$"#
