@@ -36,9 +36,10 @@ fn park_actions(
     window_id: u64,
     source_workspace_id: Option<u64>,
     target_workspace_id: u64,
-    insertion_anchor_id: Option<u64>,
+    rightward_moves: usize,
     focus_target_id: Option<u64>,
     panel_had_focus: bool,
+    focus_tiling_before_park: bool,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
 
@@ -50,11 +51,8 @@ fn park_actions(
         });
     }
 
-    // niri inserts an unfocused floating window immediately to the right of
-    // the active tiled column. Temporarily make the rightmost column active so
-    // the panel is appended to the workspace, then restore the user's focus.
-    if let Some(id) = insertion_anchor_id {
-        actions.push(Action::FocusWindow { id });
+    if focus_tiling_before_park {
+        actions.push(Action::FocusTiling {});
     } else if panel_had_focus {
         if let Some(id) = focus_target_id {
             actions.push(Action::FocusWindow { id });
@@ -67,10 +65,17 @@ fn park_actions(
         id: Some(window_id),
     });
 
-    if let (Some(anchor_id), Some(focus_id)) = (insertion_anchor_id, focus_target_id)
-        && anchor_id != focus_id
-    {
-        actions.push(Action::FocusWindow { id: focus_id });
+    // Moving a column to the end normally requires focusing it, which also
+    // moves the workspace camera. For a window selected by ID, consuming it
+    // into the next column and immediately expelling it advances it one column
+    // without touching focus. Repeat until the panel reaches the right edge.
+    for _ in 0..rightward_moves {
+        actions.push(Action::ConsumeOrExpelWindowRight {
+            id: Some(window_id),
+        });
+        actions.push(Action::ConsumeOrExpelWindowRight {
+            id: Some(window_id),
+        });
     }
     actions
 }
@@ -177,6 +182,12 @@ struct PanelOverrides {
     close_animation_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HideTrigger {
+    Explicit,
+    Automatic,
+}
+
 enum InternalEvent {
     Niri(Event),
     NiriDisconnected(String),
@@ -254,7 +265,7 @@ impl State {
                 };
                 self.show(&panel, overrides).await
             }
-            ControlCommand::Hide => self.hide().await,
+            ControlCommand::Hide => self.hide(HideTrigger::Explicit).await,
             ControlCommand::Status => return self.status(),
             ControlCommand::Reload => self.reload().await,
         };
@@ -274,7 +285,7 @@ impl State {
             .as_ref()
             .is_some_and(|active| active.name == panel)
         {
-            return self.hide().await;
+            return self.hide(HideTrigger::Explicit).await;
         }
         if let Some(pending) = self.pending.get_mut(panel) {
             pending.show_when_ready = false;
@@ -347,7 +358,7 @@ impl State {
             pending.show_when_ready = false;
         }
         if self.active.is_some() {
-            self.hide().await?;
+            self.hide(HideTrigger::Explicit).await?;
         }
 
         if let Some(window) = self.find_panel_window(panel).cloned() {
@@ -425,7 +436,7 @@ impl State {
         Ok(())
     }
 
-    async fn hide(&mut self) -> Result<String> {
+    async fn hide(&mut self, trigger: HideTrigger) -> Result<String> {
         let Some(active) = self.active.take() else {
             if let Some(pending) = self
                 .pending
@@ -439,7 +450,7 @@ impl State {
         };
 
         self.begin_transition();
-        let result = self.hide_inner(&active).await;
+        let result = self.hide_inner(&active, trigger).await;
         if let Err(error) = result {
             self.active = Some(active);
             return Err(error);
@@ -453,7 +464,7 @@ impl State {
         Ok(format!("panel {} closed", active.name))
     }
 
-    async fn hide_inner(&self, active: &ActivePanel) -> Result<()> {
+    async fn hide_inner(&self, active: &ActivePanel, trigger: HideTrigger) -> Result<()> {
         let window = self
             .windows
             .get(&active.window_id)
@@ -477,6 +488,16 @@ impl State {
                     .filter(|id| self.is_regular_tiled_window_on(*id, target_workspace_id))
             })
             .or_else(|| self.regular_tiled_window_id(target_workspace_id, Some(active.window_id)));
+        let no_other_window_is_focused = !self
+            .windows
+            .values()
+            .any(|window| window.is_focused && window.id != active.window_id);
+        let focus_tiling_before_park = trigger == HideTrigger::Explicit
+            && (panel_had_focus || no_other_window_is_focused)
+            && self
+                .workspaces
+                .get(&target_workspace_id)
+                .is_some_and(|workspace| workspace.is_focused);
 
         let animate_close = active.close_animation_ms > 0
             && window.is_floating
@@ -500,6 +521,7 @@ impl State {
             target_workspace_id,
             focus_target_id,
             panel_had_focus,
+            focus_tiling_before_park,
         )
         .await
     }
@@ -519,32 +541,37 @@ impl State {
         target_workspace_id: u64,
         focus_target_id: Option<u64>,
         panel_had_focus: bool,
+        focus_tiling_before_park: bool,
     ) -> Result<()> {
-        // Selecting a column on an inactive workspace would switch the user's
-        // view. In that case, retain niri's last active insertion point for the
-        // workspace and keep the close operation invisible.
-        let insertion_anchor_id = self
+        let target_is_focused = self
             .workspaces
             .get(&target_workspace_id)
-            .is_some_and(|workspace| workspace.is_focused)
-            .then(|| self.rightmost_tiled_window_id(target_workspace_id, Some(window_id)))
-            .flatten();
+            .is_some_and(|workspace| workspace.is_focused);
+        let rightward_moves = if target_is_focused {
+            let insertion_target_id =
+                self.regular_tiled_window_id(target_workspace_id, Some(window_id));
+            self.rightward_parking_moves(target_workspace_id, insertion_target_id, Some(window_id))
+        } else {
+            0
+        };
         let mut niri = NiriClient::connect().await?;
         for action in park_actions(
             window_id,
             source_workspace_id,
             target_workspace_id,
-            insertion_anchor_id,
+            rightward_moves,
             focus_target_id,
             panel_had_focus,
+            focus_tiling_before_park,
         ) {
             niri.action(action).await?;
         }
         tracing::debug!(
             window_id,
             target_workspace_id,
-            insertion_anchor_id,
+            rightward_moves,
             focus_target_id,
+            focus_tiling_before_park,
             "panel parked as the rightmost unfocused tiled column"
         );
         Ok(())
@@ -587,7 +614,7 @@ impl State {
         if let Some(active) = &self.active
             && !new_config.panels.contains_key(&active.name)
         {
-            self.hide().await?;
+            self.hide(HideTrigger::Explicit).await?;
         }
         self.pending.clear();
         self.config = new_config;
@@ -737,12 +764,21 @@ impl State {
             .map(|window| window.id)
     }
 
-    fn rightmost_tiled_window_id(
+    fn rightward_parking_moves(
         &self,
         workspace_id: u64,
+        insertion_target_id: Option<u64>,
         except_window_id: Option<u64>,
-    ) -> Option<u64> {
-        self.windows
+    ) -> usize {
+        let Some(insertion_column_idx) = insertion_target_id
+            .and_then(|id| self.windows.get(&id))
+            .and_then(|window| window.layout.pos_in_scrolling_layout)
+            .map(|(column_idx, _)| column_idx)
+        else {
+            return 0;
+        };
+        let rightmost_column_idx = self
+            .windows
             .values()
             .filter(|window| {
                 Some(window.id) != except_window_id
@@ -750,17 +786,15 @@ impl State {
                     && !window.is_floating
             })
             .filter_map(|window| {
-                let (column_idx, _) = window.layout.pos_in_scrolling_layout?;
-                let timestamp = window.focus_timestamp;
-                Some((
-                    window,
-                    column_idx,
-                    timestamp.map_or(0, |value| value.secs),
-                    timestamp.map_or(0, |value| value.nanos),
-                ))
+                window
+                    .layout
+                    .pos_in_scrolling_layout
+                    .map(|(column_idx, _)| column_idx)
             })
-            .max_by_key(|(_, column_idx, secs, nanos)| (*column_idx, *secs, *nanos))
-            .map(|(window, _, _, _)| window.id)
+            .max()
+            .unwrap_or(insertion_column_idx);
+
+        rightmost_column_idx.saturating_sub(insertion_column_idx)
     }
 
     fn legacy_stash_name(&self) -> &str {
@@ -873,6 +907,7 @@ impl State {
                     target_workspace_id,
                     focus_target_id,
                     panel_had_focus,
+                    false,
                 )
                 .await
             {
@@ -1043,7 +1078,7 @@ impl State {
                     .windows
                     .get(&active.window_id)
                     .is_some_and(|window| window.is_focused);
-                if !panel_is_focused && let Err(error) = self.hide().await {
+                if !panel_is_focused && let Err(error) = self.hide(HideTrigger::Automatic).await {
                     tracing::warn!(%error, "failed to hide panel automatically");
                 }
             }
@@ -1144,7 +1179,7 @@ impl State {
         };
         if pending.show_when_ready {
             if self.active.is_some() {
-                self.hide().await?;
+                self.hide(HideTrigger::Explicit).await?;
             }
             self.place_panel(
                 &pending.name,
@@ -1177,6 +1212,7 @@ impl State {
                 target_workspace_id,
                 focus_target_id,
                 window.is_focused,
+                false,
             )
             .await?;
             self.pending.remove(&name);
@@ -1442,21 +1478,30 @@ mod tests {
     }
 
     #[test]
-    fn parking_uses_the_rightmost_column_as_its_insertion_anchor() {
-        let actions = park_actions(42, Some(7), 7, Some(19), Some(11), true);
+    fn parking_moves_right_by_id_without_temporarily_focusing_the_panel() {
+        let actions = park_actions(42, Some(7), 7, 3, Some(11), true, true);
 
-        assert!(matches!(actions[0], Action::FocusWindow { id: 19 }));
+        assert!(matches!(actions[0], Action::FocusTiling {}));
         assert!(matches!(
             actions[1],
             Action::MoveWindowToTiling { id: Some(42) }
         ));
-        assert!(matches!(actions[2], Action::FocusWindow { id: 11 }));
-        assert_eq!(actions.len(), 3);
+        assert!(
+            actions[2..]
+                .iter()
+                .all(|action| matches!(action, Action::ConsumeOrExpelWindowRight { id: Some(42) }))
+        );
+        assert_eq!(actions.len(), 8);
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::FocusWindow { id: 42 }))
+        );
     }
 
     #[test]
-    fn parking_does_not_restore_focus_when_the_anchor_is_already_the_target() {
-        let actions = park_actions(42, Some(7), 7, Some(11), Some(11), true);
+    fn parking_without_rightward_moves_only_restores_focus_and_tiles() {
+        let actions = park_actions(42, Some(7), 7, 0, Some(11), true, false);
 
         assert!(matches!(
             actions.as_slice(),
@@ -1469,7 +1514,7 @@ mod tests {
 
     #[test]
     fn legacy_workspace_migration_never_follows_the_panel() {
-        let actions = park_actions(42, Some(10), 7, None, Some(11), false);
+        let actions = park_actions(42, Some(10), 7, 0, Some(11), false, false);
 
         assert!(matches!(
             actions[0],
@@ -1484,6 +1529,19 @@ mod tests {
             Action::MoveWindowToTiling { id: Some(42) }
         ));
         assert_eq!(actions.len(), 2);
+    }
+
+    #[test]
+    fn explicit_layer_shell_close_activates_tiling_before_parking() {
+        let actions = park_actions(42, Some(7), 7, 0, Some(11), false, true);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::FocusTiling {},
+                Action::MoveWindowToTiling { id: Some(42) }
+            ]
+        ));
     }
 
     #[test]
@@ -1646,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn parking_anchor_is_the_last_tiled_column() {
+    fn parking_counts_columns_to_the_right_of_the_insertion_target() {
         let mut state = test_state();
         state.workspaces.insert(7, workspace(7, 1, None, true));
 
@@ -1662,7 +1720,8 @@ mod tests {
         floating_panel.is_floating = true;
         state.windows.insert(42, floating_panel);
 
-        assert_eq!(state.rightmost_tiled_window_id(7, Some(42)), Some(19));
+        assert_eq!(state.rightward_parking_moves(7, Some(11), Some(42)), 3);
+        assert_eq!(state.rightward_parking_moves(7, Some(19), Some(42)), 0);
     }
 
     #[test]
