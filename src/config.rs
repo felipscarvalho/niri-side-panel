@@ -11,39 +11,35 @@ pub const EXAMPLE_CONFIG: &str = r#"# niri-side-panel
 # All applications below are launched as Flatpaks.
 
 [general]
-auto_hide_delay_ms = 180
 hide_on_null_focus = true
 hide_on_workspace_change = true
 
 [panels.ticktick]
 flatpak_id = "com.ticktick.TickTick"
 app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
-width = 0.60
+width = 0.70
 height = 1.0
 margin = 4
 side = "right"
-auto_hide = true
 close_animation_ms = 260
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
-width = 0.60
+width = 0.70
 height = 1.0
 margin = 4
 side = "right"
-auto_hide = true
 close_animation_ms = 260
 
 [panels.discord]
 flatpak_id = "com.discordapp.Discord"
 app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"
 terminate_on_close = true
-width = 0.60
+width = 0.70
 height = 1.0
 margin = 4
 side = "right"
-auto_hide = true
 close_animation_ms = 260
 "#;
 
@@ -62,7 +58,10 @@ pub struct GeneralConfig {
     /// dedicated named parking workspace.
     #[serde(default, rename = "stash_workspace")]
     pub legacy_stash_workspace: Option<String>,
-    pub auto_hide_delay_ms: u64,
+    /// Accepted so configurations written by versions before 1.1 continue to
+    /// load. Focus loss is event-driven and this value is ignored.
+    #[serde(default, rename = "auto_hide_delay_ms", skip_serializing)]
+    pub _legacy_auto_hide_delay_ms: Option<u64>,
     pub hide_on_null_focus: bool,
     pub hide_on_workspace_change: bool,
 }
@@ -71,7 +70,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             legacy_stash_workspace: None,
-            auto_hide_delay_ms: 180,
+            _legacy_auto_hide_delay_ms: None,
             hide_on_null_focus: true,
             hide_on_workspace_change: true,
         }
@@ -93,8 +92,10 @@ pub struct PanelConfig {
     pub margin: u32,
     #[serde(default)]
     pub side: Side,
-    #[serde(default = "default_true")]
-    pub auto_hide: bool,
+    /// Accepted for backwards compatibility. Pinning is now runtime state
+    /// owned by the application, so this value is ignored.
+    #[serde(default, rename = "auto_hide", skip_serializing)]
+    pub _legacy_auto_hide: Option<bool>,
     #[serde(default = "default_close_animation_ms")]
     pub close_animation_ms: u64,
 }
@@ -108,7 +109,7 @@ pub enum Side {
 }
 
 fn default_width() -> f64 {
-    0.60
+    0.70
 }
 
 fn default_height() -> f64 {
@@ -117,10 +118,6 @@ fn default_height() -> f64 {
 
 fn default_margin() -> u32 {
     4
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_close_animation_ms() -> u64 {
@@ -167,9 +164,6 @@ impl Config {
             .is_some_and(|workspace| workspace.trim().is_empty())
         {
             bail!("general.stash_workspace cannot be empty");
-        }
-        if self.general.auto_hide_delay_ms > 5_000 {
-            bail!("general.auto_hide_delay_ms must be between 0 and 5000");
         }
         if self.panels.is_empty() {
             bail!("configure at least one [panels.<name>] entry");
@@ -273,7 +267,7 @@ mod tests {
         )
         .unwrap();
         let panel = &config.panels["notes"];
-        assert_eq!(panel.width, 0.60);
+        assert_eq!(panel.width, 0.70);
         assert_eq!(panel.height, 1.0);
         assert_eq!(panel.margin, 4);
         assert_eq!(panel.close_animation_ms, 260);
@@ -283,6 +277,26 @@ mod tests {
             config.general.legacy_stash_workspace.as_deref(),
             Some("__sidepanel")
         );
+    }
+
+    #[test]
+    fn pre_runtime_state_focus_settings_are_accepted_for_migration() {
+        let config: Config = toml::from_str(
+            r#"
+            [general]
+            auto_hide_delay_ms = 180
+
+            [panels.notes]
+            flatpak_id = "example.Notes"
+            app_id = "^notes$"
+            auto_hide = false
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.general._legacy_auto_hide_delay_ms, Some(180));
+        assert_eq!(config.panels["notes"]._legacy_auto_hide, Some(false));
+        config.validate().unwrap();
     }
 
     #[test]

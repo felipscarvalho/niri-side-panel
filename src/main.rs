@@ -6,9 +6,9 @@ mod protocol;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use config::Side;
-use protocol::{ControlCommand, ControlReply};
+use protocol::{ControlCommand, ControlReply, StateChange};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -53,9 +53,6 @@ enum Command {
         /// Override the configured side.
         #[arg(long)]
         side: Option<Side>,
-        /// Override automatic hiding for this opening.
-        #[arg(long, action = ArgAction::Set)]
-        auto_hide: Option<bool>,
         /// Override the closing slide duration in milliseconds.
         #[arg(long)]
         close_animation_ms: Option<u64>,
@@ -75,9 +72,6 @@ enum Command {
         /// Override the configured side.
         #[arg(long)]
         side: Option<Side>,
-        /// Override automatic hiding for this opening.
-        #[arg(long, action = ArgAction::Set)]
-        auto_hide: Option<bool>,
         /// Override the closing slide duration in milliseconds.
         #[arg(long)]
         close_animation_ms: Option<u64>,
@@ -86,6 +80,28 @@ enum Command {
     Hide,
     /// Close a panel application without focusing its window.
     Close { panel: String },
+    /// Pin or unpin an application panel.
+    Pin {
+        panel: String,
+        #[arg(value_enum, default_value_t = StateChange::Toggle)]
+        change: StateChange,
+    },
+    /// Pin or unpin the panel associated with the selected output.
+    PinActive {
+        #[arg(value_enum, default_value_t = StateChange::Toggle)]
+        change: StateChange,
+    },
+    /// Expand an application panel to 95%, or restore its normal width.
+    Expand {
+        panel: String,
+        #[arg(value_enum, default_value_t = StateChange::Toggle)]
+        change: StateChange,
+    },
+    /// Expand or restore the panel associated with the selected output.
+    ExpandActive {
+        #[arg(value_enum, default_value_t = StateChange::Toggle)]
+        change: StateChange,
+    },
     /// Show daemon and panel state.
     Status,
     /// Reload the daemon configuration.
@@ -152,7 +168,6 @@ async fn run() -> Result<()> {
                     height,
                     margin,
                     side,
-                    auto_hide,
                     close_animation_ms,
                 } => ControlCommand::Toggle {
                     panel,
@@ -161,7 +176,6 @@ async fn run() -> Result<()> {
                     height,
                     margin,
                     side,
-                    auto_hide,
                     close_animation_ms,
                 },
                 Command::Show {
@@ -170,7 +184,6 @@ async fn run() -> Result<()> {
                     height,
                     margin,
                     side,
-                    auto_hide,
                     close_animation_ms,
                 } => ControlCommand::Show {
                     panel,
@@ -179,11 +192,30 @@ async fn run() -> Result<()> {
                     height,
                     margin,
                     side,
-                    auto_hide,
                     close_animation_ms,
                 },
                 Command::Hide => ControlCommand::Hide { output },
                 Command::Close { panel } => ControlCommand::Close { panel },
+                Command::Pin { panel, change } => ControlCommand::Pin {
+                    panel: Some(panel),
+                    output: None,
+                    change,
+                },
+                Command::PinActive { change } => ControlCommand::Pin {
+                    panel: None,
+                    output,
+                    change,
+                },
+                Command::Expand { panel, change } => ControlCommand::Expand {
+                    panel: Some(panel),
+                    output: None,
+                    change,
+                },
+                Command::ExpandActive { change } => ControlCommand::Expand {
+                    panel: None,
+                    output,
+                    change,
+                },
                 Command::Status => ControlCommand::Status { output },
                 Command::Reload => ControlCommand::Reload,
                 Command::Daemon | Command::ValidateConfig | Command::PrintExampleConfig => {

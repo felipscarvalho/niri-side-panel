@@ -59,11 +59,10 @@ if ! grep -Eq '^[[:space:]]*\[panels\.discord\][[:space:]]*(#.*)?$' "${config_ta
     'flatpak_id = "com.discordapp.Discord"' \
     'app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"' \
     'terminate_on_close = true' \
-    'width = 0.60' \
+    'width = 0.70' \
     'height = 1.0' \
     'margin = 4' \
     'side = "right"' \
-    'auto_hide = true' \
     'close_animation_ms = 260' >> "${config_tmp}"
 
   if "${project_dir}/target/release/niri-side-panel" \

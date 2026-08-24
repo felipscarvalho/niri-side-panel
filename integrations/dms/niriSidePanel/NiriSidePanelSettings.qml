@@ -47,7 +47,7 @@ PluginSettings {
         settingKey: "ticktickWidth"
         label: "TickTick width"
         description: "Percentage of the niri work area used by TickTick."
-        defaultValue: 60
+        defaultValue: 70
         minimum: 20
         maximum: 70
         unit: "%"
@@ -58,7 +58,7 @@ PluginSettings {
         settingKey: "obsidianWidth"
         label: "Obsidian width"
         description: "Percentage of the niri work area used by Obsidian."
-        defaultValue: 60
+        defaultValue: 70
         minimum: 20
         maximum: 70
         unit: "%"
@@ -69,7 +69,7 @@ PluginSettings {
         settingKey: "discordWidth"
         label: "Discord width"
         description: "Percentage of the niri work area used by Discord."
-        defaultValue: 60
+        defaultValue: 70
         minimum: 20
         maximum: 70
         unit: "%"
@@ -107,13 +107,6 @@ PluginSettings {
         maximum: 600
         unit: "ms"
         leftIcon: "animation"
-    }
-
-    ToggleSetting {
-        settingKey: "autoHide"
-        label: "Hide on focus loss"
-        description: "Park the visible application after clicking another window or the desktop."
-        defaultValue: true
     }
 
     ToggleSetting {

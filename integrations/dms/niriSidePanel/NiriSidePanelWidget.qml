@@ -9,6 +9,8 @@ PluginComponent {
     id: root
 
     property string activePanel: ""
+    property bool activeFixed: false
+    property bool activeExpanded: false
     property var runningPanels: ({})
     property bool daemonOnline: false
     property bool busy: false
@@ -22,17 +24,16 @@ PluginComponent {
         ? defaultBinaryPath
         : configuredBinaryPath
     readonly property string panelSide: pluginData.side || "right"
-    readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 60) / 100
-    readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 60) / 100
-    readonly property real discordWidth: (pluginData.discordWidth ?? 60) / 100
+    readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 70) / 100
+    readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 70) / 100
+    readonly property real discordWidth: (pluginData.discordWidth ?? 70) / 100
     readonly property real panelHeight: (pluginData.panelHeight ?? 100) / 100
     readonly property int panelMargin: pluginData.panelMargin ?? 4
     readonly property int closeAnimationMs: pluginData.closeAnimationMs ?? 260
-    readonly property bool autoHide: pluginData.autoHide ?? true
     readonly property bool showLabel: pluginData.showLabel ?? true
 
     popoutWidth: 360
-    popoutHeight: 340
+    popoutHeight: 410
 
     Timer {
         interval: 2000
@@ -66,20 +67,34 @@ PluginComponent {
             daemonOnline = exitCode === 0;
             if (exitCode !== 0) {
                 activePanel = "";
+                activeFixed = false;
+                activeExpanded = false;
                 runningPanels = ({});
                 return;
             }
             try {
                 const reply = JSON.parse(stdout);
-                activePanel = reply.data?.active || "";
+                const nextActivePanel = reply.data?.active || "";
+                let nextActiveFixed = false;
+                let nextActiveExpanded = false;
                 const nextRunningPanels = {};
-                for (const panel of reply.data?.panels || [])
+                for (const panel of reply.data?.panels || []) {
                     nextRunningPanels[panel.name] = panel.running === true;
+                    if (panel.name === nextActivePanel) {
+                        nextActiveFixed = panel.fixed === true;
+                        nextActiveExpanded = panel.expanded === true;
+                    }
+                }
+                activePanel = nextActivePanel;
+                activeFixed = nextActiveFixed;
+                activeExpanded = nextActiveExpanded;
                 runningPanels = nextRunningPanels;
                 errorText = "";
             } catch (error) {
                 daemonOnline = false;
                 activePanel = "";
+                activeFixed = false;
+                activeExpanded = false;
                 runningPanels = ({});
             }
         }, 3000);
@@ -100,8 +115,7 @@ PluginComponent {
             "--height", String(panelHeight),
             "--margin", String(panelMargin),
             "--side", panelSide,
-            "--close-animation-ms", String(closeAnimationMs),
-            "--auto-hide", autoHide ? "true" : "false"
+            "--close-animation-ms", String(closeAnimationMs)
         ]), (stdout, exitCode) => {
             busy = false;
             if (exitCode !== 0) {
@@ -110,6 +124,21 @@ PluginComponent {
             }
             refreshStatus();
         }, 15000);
+    }
+
+    function changeRuntimeState(command) {
+        if (activePanel === "")
+            return;
+        busy = true;
+        errorText = "";
+        run(["--json", command, activePanel, "toggle"], (stdout, exitCode) => {
+            busy = false;
+            if (exitCode !== 0) {
+                errorText = stdout.trim() || "Could not update " + activePanel;
+                ToastService.showError(errorText);
+            }
+            refreshStatus();
+        }, 5000);
     }
 
     function hidePanel() {
@@ -239,6 +268,51 @@ PluginComponent {
         }
     }
 
+    component RuntimeActionButton: Rectangle {
+        id: actionButton
+        required property string label
+        required property string iconName
+        required property bool selected
+        signal triggered()
+
+        height: 44
+        radius: Theme.cornerRadius
+        color: selected
+            ? Theme.primary
+            : (actionMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainerHigh)
+        border.width: selected ? 0 : 1
+        border.color: Theme.outlineLight
+
+        Row {
+            anchors.centerIn: parent
+            spacing: Theme.spacingS
+
+            DankIcon {
+                name: actionButton.iconName
+                size: 19
+                color: actionButton.selected ? Theme.primaryText : Theme.primary
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            StyledText {
+                text: actionButton.label
+                font.pixelSize: Theme.fontSizeSmall
+                font.weight: Font.Bold
+                color: actionButton.selected ? Theme.primaryText : Theme.surfaceText
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+
+        MouseArea {
+            id: actionMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            enabled: !root.busy
+            onClicked: actionButton.triggered()
+        }
+    }
+
     horizontalBarPill: Component {
         Row {
             spacing: Theme.spacingS
@@ -281,6 +355,29 @@ PluginComponent {
             Column {
                 width: parent.width
                 spacing: Theme.spacingM
+
+                Row {
+                    width: parent.width
+                    height: visible ? 44 : 0
+                    visible: root.activePanel !== ""
+                    spacing: Theme.spacingM
+
+                    RuntimeActionButton {
+                        width: (parent.width - parent.spacing) / 2
+                        label: root.activeFixed ? "Pinned" : "Pin"
+                        iconName: root.activeFixed ? "keep_off" : "push_pin"
+                        selected: root.activeFixed
+                        onTriggered: root.changeRuntimeState("pin")
+                    }
+
+                    RuntimeActionButton {
+                        width: (parent.width - parent.spacing) / 2
+                        label: root.activeExpanded ? "Restore" : "Expand to 95%"
+                        iconName: root.activeExpanded ? "close_fullscreen" : "open_in_full"
+                        selected: root.activeExpanded
+                        onTriggered: root.changeRuntimeState("expand")
+                    }
+                }
 
                 PanelButton {
                     panelName: "ticktick"

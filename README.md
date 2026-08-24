@@ -8,7 +8,11 @@ Ao fechar o painel, a aplicação permanece no último workspace, mas vira a
 última coluna tiled à direita, sem foco. O estado aberto/fechado é independente
 por output: clicar em uma janela de outra tela não fecha o painel. Clicar em
 outra janela na mesma tela, no desktop daquela tela ou mudar seu workspace fecha
-o painel quando `auto_hide` está habilitado.
+imediatamente o painel, a menos que sua aplicação esteja fixada.
+
+Os estados fixado e expandido pertencem à aplicação, não ao output. Eles
+acompanham sua janela quando ela é movida para outra tela, sobrevivem enquanto a
+aplicação permanece aberta e não são gravados na configuração.
 
 ## Como funciona
 
@@ -97,6 +101,8 @@ as regras das janelas Flatpak e estes atalhos:
 | `Mod+Ctrl+D` | alternar Obsidian |
 | `Mod+Ctrl+C` | alternar Discord |
 | `Mod+Ctrl+Escape` | fechar qualquer painel |
+| `Mod+Ctrl+A` | fixar/desfixar o painel ativo |
+| `Mod+Ctrl+S` | expandir/restaurar o painel ativo |
 
 Para validar e recarregar manualmente:
 
@@ -128,6 +134,8 @@ Abra as configurações do DMS, habilite **Niri Side Panels** e adicione o widge
 instância do widget usa o nome da sua própria tela e controla somente o painel
 daquele output. Quando uma aplicação está aberta, o botão de energia ao lado do
 item solicita que o niri feche sua janela sem precisar focá-la primeiro.
+Quando há um painel ativo, ações no topo do popout permitem fixar a aplicação ou
+expandir sua largura temporariamente para 95% da área útil.
 
 As configurações do plugin no DMS controlam:
 
@@ -136,7 +144,6 @@ As configurações do plugin no DMS controlam:
 - margem da borda;
 - lado esquerdo ou direito;
 - duração da animação de fechamento;
-- auto-hide;
 - rótulo exibido na DankBar;
 - caminho do executável.
 
@@ -152,6 +159,10 @@ niri-side-panel toggle obsidian
 niri-side-panel toggle discord
 niri-side-panel hide
 niri-side-panel close obsidian
+niri-side-panel pin obsidian toggle
+niri-side-panel expand obsidian toggle
+niri-side-panel pin-active toggle
+niri-side-panel expand-active toggle
 niri-side-panel status
 niri-side-panel --json status
 niri-side-panel reload
@@ -169,7 +180,14 @@ niri-side-panel --output HDMI-A-1 --json status
 ```
 
 O status JSON mantém `active` para o output selecionado e também expõe
-`active_by_output` com todos os painéis visíveis.
+`active_by_output` com todos os painéis visíveis. Cada item de `panels` inclui
+`fixed`, `expanded`, `normal_width` e `current_width`; esses valores pertencem à
+aplicação.
+
+`pin` e `expand` aceitam `toggle`, `on` ou `off`. As variantes `pin-active` e
+`expand-active` resolvem a aplicação associada ao output selecionado, mas
+alteram o estado global daquela aplicação. Expandir não usa fullscreen: a janela
+continua floating e ancorada à borda.
 
 Também é possível sobrescrever propriedades por chamada:
 
@@ -179,8 +197,7 @@ niri-side-panel toggle obsidian \
   --height 1.0 \
   --margin 4 \
   --side left \
-  --close-animation-ms 260 \
-  --auto-hide false
+  --close-animation-ms 260
 ```
 
 Para depurar, execute o daemon em um terminal:
@@ -217,39 +234,35 @@ A configuração inicial já aponta para os IDs Flatpak corretos:
 
 ```toml
 [general]
-auto_hide_delay_ms = 180
 hide_on_null_focus = true
 hide_on_workspace_change = true
 
 [panels.ticktick]
 flatpak_id = "com.ticktick.TickTick"
 app_id = "(?i)^(ticktick|com\\.ticktick\\.TickTick)$"
-width = 0.60
+width = 0.70
 height = 1.0
 margin = 4
 side = "right"
-auto_hide = true
 close_animation_ms = 260
 
 [panels.obsidian]
 flatpak_id = "md.obsidian.Obsidian"
 app_id = "(?i)^(obsidian|md\\.obsidian\\.Obsidian)$"
-width = 0.60
+width = 0.70
 height = 1.0
 margin = 4
 side = "right"
-auto_hide = true
 close_animation_ms = 260
 
 [panels.discord]
 flatpak_id = "com.discordapp.Discord"
 app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"
 terminate_on_close = true
-width = 0.60
+width = 0.70
 height = 1.0
 margin = 4
 side = "right"
-auto_hide = true
 close_animation_ms = 260
 ```
 
@@ -261,6 +274,14 @@ niri-side-panel reload
 
 `close_animation_ms` define quanto tempo o painel usa para deslizar para fora
 antes de ser estacionado. Use `0` para desabilitar a animação.
+
+O fechamento por perda de foco é orientado diretamente pelos eventos do niri e
+não possui atraso configurável. `auto_hide_delay_ms` e `auto_hide` de arquivos
+antigos ainda são aceitos para permitir a atualização, mas são ignorados.
+
+Fixar ou expandir uma aplicação não altera este arquivo. Os estados continuam
+ao esconder e reabrir sua janela, mas são descartados quando a aplicação é
+encerrada ou o daemon reinicia.
 
 `terminate_on_close = true` faz o botão de energia encerrar todas as instâncias
 do Flatpak com `flatpak kill`. Essa opção vem habilitada para o Discord porque

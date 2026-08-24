@@ -2,12 +2,31 @@ use std::env;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::config::Side;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StateChange {
+    Toggle,
+    On,
+    Off,
+}
+
+impl StateChange {
+    pub fn apply(self, current: bool) -> bool {
+        match self {
+            Self::Toggle => !current,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -19,7 +38,6 @@ pub enum ControlCommand {
         height: Option<f64>,
         margin: Option<u32>,
         side: Option<Side>,
-        auto_hide: Option<bool>,
         close_animation_ms: Option<u64>,
     },
     Show {
@@ -29,7 +47,6 @@ pub enum ControlCommand {
         height: Option<f64>,
         margin: Option<u32>,
         side: Option<Side>,
-        auto_hide: Option<bool>,
         close_animation_ms: Option<u64>,
     },
     Hide {
@@ -37,6 +54,16 @@ pub enum ControlCommand {
     },
     Close {
         panel: String,
+    },
+    Pin {
+        panel: Option<String>,
+        output: Option<String>,
+        change: StateChange,
+    },
+    Expand {
+        panel: Option<String>,
+        output: Option<String>,
+        change: StateChange,
     },
     Status {
         output: Option<String>,

@@ -14,7 +14,7 @@ window-rule {
 
     open-focused false
     open-floating true
-    default-column-width { proportion 0.60; }
+    default-column-width { proportion 0.70; }
     default-window-height { proportion 1.0; }
     default-floating-position x=4 y=4 relative-to="top-right"
 }
@@ -33,5 +33,11 @@ binds {
     }
     Mod+Ctrl+Escape {
         spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" hide"
+    }
+    Mod+Ctrl+A {
+        spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" pin-active toggle"
+    }
+    Mod+Ctrl+S {
+        spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" expand-active toggle"
     }
 }
