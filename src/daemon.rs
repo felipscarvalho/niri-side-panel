@@ -62,14 +62,20 @@ fn resize_actions(window_id: u64, side: Side, margin: u32, width: f64) -> Vec<Ac
     actions
 }
 
+#[derive(Clone, Copy)]
+struct ParkFocus {
+    target_id: Option<u64>,
+    panel_had_focus: bool,
+    tiling_before_park: bool,
+    workspace_is_focused: bool,
+}
+
 fn park_actions(
     window_id: u64,
     source_workspace_id: Option<u64>,
     target_workspace_id: u64,
     rightward_moves: usize,
-    focus_target_id: Option<u64>,
-    panel_had_focus: bool,
-    focus_tiling_before_park: bool,
+    focus: ParkFocus,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
 
@@ -81,13 +87,18 @@ fn park_actions(
         });
     }
 
-    if focus_tiling_before_park {
-        actions.push(Action::FocusTiling {});
-    } else if panel_had_focus {
-        if let Some(id) = focus_target_id {
-            actions.push(Action::FocusWindow { id });
-        } else {
-            actions.push(Action::FocusWindowPrevious {});
+    // A workspace activation is authoritative. Niri may still report the
+    // panel as focused while this close is being processed, but restoring a
+    // window from its old workspace would undo the user's workspace switch.
+    if focus.workspace_is_focused {
+        if focus.tiling_before_park {
+            actions.push(Action::FocusTiling {});
+        } else if focus.panel_had_focus {
+            if let Some(id) = focus.target_id {
+                actions.push(Action::FocusWindow { id });
+            } else {
+                actions.push(Action::FocusWindowPrevious {});
+            }
         }
     }
 
@@ -890,9 +901,12 @@ impl State {
             source_workspace_id,
             target_workspace_id,
             rightward_moves,
-            focus_target_id,
-            panel_had_focus,
-            focus_tiling_before_park,
+            ParkFocus {
+                target_id: focus_target_id,
+                panel_had_focus,
+                tiling_before_park: focus_tiling_before_park,
+                workspace_is_focused: target_is_focused,
+            },
         ) {
             niri.action(action).await?;
         }
@@ -902,6 +916,7 @@ impl State {
             rightward_moves,
             focus_target_id,
             focus_tiling_before_park,
+            target_is_focused,
             "panel parked as the rightmost unfocused tiled column"
         );
         Ok(())
@@ -1940,7 +1955,18 @@ mod tests {
 
     #[test]
     fn parking_moves_right_by_id_without_temporarily_focusing_the_panel() {
-        let actions = park_actions(42, Some(7), 7, 3, Some(11), true, true);
+        let actions = park_actions(
+            42,
+            Some(7),
+            7,
+            3,
+            ParkFocus {
+                target_id: Some(11),
+                panel_had_focus: true,
+                tiling_before_park: true,
+                workspace_is_focused: true,
+            },
+        );
 
         assert!(matches!(actions[0], Action::FocusTiling {}));
         assert!(matches!(
@@ -1962,7 +1988,18 @@ mod tests {
 
     #[test]
     fn parking_without_rightward_moves_only_restores_focus_and_tiles() {
-        let actions = park_actions(42, Some(7), 7, 0, Some(11), true, false);
+        let actions = park_actions(
+            42,
+            Some(7),
+            7,
+            0,
+            ParkFocus {
+                target_id: Some(11),
+                panel_had_focus: true,
+                tiling_before_park: false,
+                workspace_is_focused: true,
+            },
+        );
 
         assert!(matches!(
             actions.as_slice(),
@@ -1975,7 +2012,18 @@ mod tests {
 
     #[test]
     fn legacy_workspace_migration_never_follows_the_panel() {
-        let actions = park_actions(42, Some(10), 7, 0, Some(11), false, false);
+        let actions = park_actions(
+            42,
+            Some(10),
+            7,
+            0,
+            ParkFocus {
+                target_id: Some(11),
+                panel_had_focus: false,
+                tiling_before_park: false,
+                workspace_is_focused: true,
+            },
+        );
 
         assert!(matches!(
             actions[0],
@@ -1994,7 +2042,18 @@ mod tests {
 
     #[test]
     fn explicit_layer_shell_close_activates_tiling_before_parking() {
-        let actions = park_actions(42, Some(7), 7, 0, Some(11), false, true);
+        let actions = park_actions(
+            42,
+            Some(7),
+            7,
+            0,
+            ParkFocus {
+                target_id: Some(11),
+                panel_had_focus: false,
+                tiling_before_park: true,
+                workspace_is_focused: true,
+            },
+        );
 
         assert!(matches!(
             actions.as_slice(),
@@ -2003,6 +2062,31 @@ mod tests {
                 Action::MoveWindowToTiling { id: Some(42) }
             ]
         ));
+    }
+
+    #[test]
+    fn parking_on_an_inactive_workspace_never_steals_focus_back() {
+        let actions = park_actions(
+            42,
+            Some(7),
+            7,
+            0,
+            ParkFocus {
+                target_id: Some(11),
+                panel_had_focus: true,
+                tiling_before_park: false,
+                workspace_is_focused: false,
+            },
+        );
+
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::MoveWindowToTiling { id: Some(42) }]
+        ));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::FocusWindow { .. } | Action::FocusWindowPrevious {} | Action::FocusTiling {}
+        )));
     }
 
     #[test]

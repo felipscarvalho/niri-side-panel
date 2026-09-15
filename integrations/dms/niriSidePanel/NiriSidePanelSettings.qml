@@ -66,6 +66,17 @@ PluginSettings {
     }
 
     SliderSetting {
+        settingKey: "readestWidth"
+        label: "Readest width"
+        description: "Percentage of the niri work area used by Readest."
+        defaultValue: 70
+        minimum: 20
+        maximum: 70
+        unit: "%"
+        leftIcon: "menu_book"
+    }
+
+    SliderSetting {
         settingKey: "discordWidth"
         label: "Discord width"
         description: "Percentage of the niri work area used by Discord."

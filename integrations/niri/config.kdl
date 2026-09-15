@@ -9,6 +9,8 @@ window-rule {
     match app-id=r#"(?i)^com\.ticktick\.TickTick$"#
     match app-id=r#"(?i)^obsidian$"#
     match app-id=r#"(?i)^md\.obsidian\.Obsidian$"#
+    match app-id=r#"(?i)^readest$"#
+    match app-id=r#"(?i)^com\.bilingify\.readest$"#
     match app-id=r#"(?i)^discord$"#
     match app-id=r#"(?i)^com\.discordapp\.Discord$"#
 
@@ -28,8 +30,11 @@ binds {
     Mod+Ctrl+D {
         spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" toggle obsidian"
     }
-    Mod+Ctrl+C {
+    Mod+Ctrl+W {
         spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" toggle discord"
+    }
+    Mod+Ctrl+Q {
+        spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" toggle readest"
     }
     Mod+Ctrl+Escape {
         spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" hide"

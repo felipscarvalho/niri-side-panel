@@ -26,6 +26,7 @@ PluginComponent {
     readonly property string panelSide: pluginData.side || "right"
     readonly property real ticktickWidth: (pluginData.ticktickWidth ?? 70) / 100
     readonly property real obsidianWidth: (pluginData.obsidianWidth ?? 70) / 100
+    readonly property real readestWidth: (pluginData.readestWidth ?? 70) / 100
     readonly property real discordWidth: (pluginData.discordWidth ?? 70) / 100
     readonly property real panelHeight: (pluginData.panelHeight ?? 100) / 100
     readonly property int panelMargin: pluginData.panelMargin ?? 4
@@ -33,7 +34,7 @@ PluginComponent {
     readonly property bool showLabel: pluginData.showLabel ?? true
 
     popoutWidth: 360
-    popoutHeight: 410
+    popoutHeight: 480
 
     Timer {
         interval: 2000
@@ -391,6 +392,13 @@ PluginComponent {
                     label: "Obsidian"
                     iconName: "edit_note"
                     panelWidth: root.obsidianWidth
+                }
+
+                PanelButton {
+                    panelName: "readest"
+                    label: "Readest"
+                    iconName: "menu_book"
+                    panelWidth: root.readestWidth
                 }
 
                 PanelButton {

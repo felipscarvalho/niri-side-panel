@@ -32,6 +32,15 @@ margin = 4
 side = "right"
 close_animation_ms = 260
 
+[panels.readest]
+flatpak_id = "com.bilingify.readest"
+app_id = "(?i)^(readest|com\\.bilingify\\.readest)$"
+width = 0.70
+height = 1.0
+margin = 4
+side = "right"
+close_animation_ms = 260
+
 [panels.discord]
 flatpak_id = "com.discordapp.Discord"
 app_id = "(?i)^(discord|com\\.discordapp\\.Discord)$"
@@ -239,6 +248,8 @@ mod tests {
         assert!(config.panel_matches("ticktick", Some("com.ticktick.TickTick")));
         assert!(config.panel_matches("obsidian", Some("Obsidian")));
         assert!(config.panel_matches("obsidian", Some("md.obsidian.Obsidian")));
+        assert!(config.panel_matches("readest", Some("readest")));
+        assert!(config.panel_matches("readest", Some("com.bilingify.readest")));
         assert!(config.panel_matches("discord", Some("discord")));
         assert!(config.panel_matches("discord", Some("com.discordapp.Discord")));
         assert_eq!(config.panels["discord"].terminate_on_close, Some(true));

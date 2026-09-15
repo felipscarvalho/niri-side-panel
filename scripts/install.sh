@@ -79,6 +79,35 @@ if ! grep -Eq '^[[:space:]]*\[panels\.discord\][[:space:]]*(#.*)?$' "${config_ta
   fi
 fi
 
+readest_config_added=false
+if ! grep -Eq '^[[:space:]]*\[panels\.readest\][[:space:]]*(#.*)?$' "${config_target}"; then
+  readest_config_backup="${config_target}.bak.pre-readest"
+  readest_config_tmp="$(mktemp "${config_target}.readest.XXXXXX")"
+  cp -p -- "${config_target}" "${readest_config_tmp}"
+  printf '\n[panels.readest]\n' >> "${readest_config_tmp}"
+  printf '%s\n' \
+    'flatpak_id = "com.bilingify.readest"' \
+    'app_id = "(?i)^(readest|com\\.bilingify\\.readest)$"' \
+    'width = 0.70' \
+    'height = 1.0' \
+    'margin = 4' \
+    'side = "right"' \
+    'close_animation_ms = 260' >> "${readest_config_tmp}"
+
+  if "${project_dir}/target/release/niri-side-panel" \
+    --config "${readest_config_tmp}" validate-config >/dev/null; then
+    if [[ ! -e "${readest_config_backup}" ]]; then
+      cp -p -- "${config_target}" "${readest_config_backup}"
+    fi
+    mv -- "${readest_config_tmp}" "${config_target}"
+    readest_config_added=true
+  else
+    rm -f -- "${readest_config_tmp}"
+    printf 'Could not add Readest because the migrated configuration is invalid.\n' >&2
+    exit 1
+  fi
+fi
+
 service_target="${config_home}/systemd/user/niri-side-panel.service"
 install -Dm644 \
   "${project_dir}/integrations/systemd/niri-side-panel.service" \
@@ -106,6 +135,9 @@ printf 'Installed binary: %s\n' "${HOME}/.local/bin/niri-side-panel"
 printf 'Config: %s\n' "${config_target}"
 if "${discord_config_added}"; then
   printf 'Config migration: added Discord panel (backup: %s)\n' "${config_backup}"
+fi
+if "${readest_config_added}"; then
+  printf 'Config migration: added Readest panel (backup: %s)\n' "${readest_config_backup}"
 fi
 printf 'DMS plugin: %s\n' "${dms_target}"
 printf 'Niri integration: %s\n' "${niri_snippet_target}"
