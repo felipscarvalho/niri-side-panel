@@ -60,6 +60,11 @@ pub enum ControlCommand {
         output: Option<String>,
         change: StateChange,
     },
+    Dock {
+        panel: Option<String>,
+        output: Option<String>,
+        change: StateChange,
+    },
     Expand {
         panel: Option<String>,
         output: Option<String>,

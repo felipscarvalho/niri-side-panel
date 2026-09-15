@@ -24,9 +24,18 @@ use crate::protocol::{self, ControlCommand, ControlReply, StateChange};
 const PARKING_GRACE: Duration = Duration::from_millis(800);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPANDED_WIDTH: f64 = 0.95;
+const DOCKED_WIDTH: f64 = 0.30;
+const DOCKED_CONTENT_WIDTH: f64 = 1.0 - DOCKED_WIDTH;
 
 fn ipc_percent(fraction: f64) -> f64 {
     fraction * 100.0
+}
+
+fn dock_content_width(output_width: f64, margin: u32) -> f64 {
+    if output_width <= 0.0 {
+        return DOCKED_CONTENT_WIDTH;
+    }
+    (DOCKED_CONTENT_WIDTH - f64::from(margin) / output_width).max(0.0)
 }
 
 fn right_panel_x(output_width: f64, actual_width: f64, margin: u32) -> f64 {
@@ -60,6 +69,100 @@ fn resize_actions(window_id: u64, side: Side, margin: u32, width: f64) -> Vec<Ac
         });
     }
     actions
+}
+
+#[derive(Clone, Copy)]
+struct DockActionContext {
+    source_workspace_id: Option<u64>,
+    target_workspace_id: u64,
+    workspace_height: Option<i32>,
+    margin: u32,
+    focus_window_id: Option<u64>,
+}
+
+fn dock_actions(
+    window_id: u64,
+    context: DockActionContext,
+    placement: &DockPlacement,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+
+    if context.source_workspace_id != Some(context.target_workspace_id) {
+        actions.push(Action::MoveWindowToWorkspace {
+            window_id: Some(window_id),
+            reference: WorkspaceReferenceArg::Id(context.target_workspace_id),
+            focus: false,
+        });
+    }
+
+    let height_change = context
+        .workspace_height
+        .map_or_else(|| SizeChange::SetProportion(100.0), SizeChange::SetFixed);
+    actions.extend([
+        Action::MoveWindowToFloating {
+            id: Some(window_id),
+        },
+        Action::SetWindowWidth {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(ipc_percent(DOCKED_WIDTH)),
+        },
+        Action::SetWindowHeight {
+            id: Some(window_id),
+            change: height_change,
+        },
+        Action::MoveFloatingWindow {
+            id: Some(window_id),
+            x: PositionChange::SetProportion(ipc_percent(DOCKED_CONTENT_WIDTH)),
+            y: PositionChange::SetFixed(f64::from(context.margin)),
+        },
+    ]);
+    if context.margin > 0 {
+        actions.push(Action::MoveFloatingWindow {
+            id: Some(window_id),
+            x: PositionChange::AdjustFixed(-f64::from(context.margin)),
+            y: PositionChange::AdjustFixed(0.0),
+        });
+    }
+
+    actions.extend(resize_dock_content_actions(placement));
+    if let Some(id) = context.focus_window_id {
+        actions.push(Action::FocusWindow { id });
+    }
+    actions
+}
+
+fn resize_dock_content_actions(placement: &DockPlacement) -> Vec<Action> {
+    let total_width = placement
+        .windows
+        .iter()
+        .map(|window| f64::from(window.original_width))
+        .sum::<f64>();
+    if total_width <= 0.0 {
+        return Vec::new();
+    }
+
+    placement
+        .windows
+        .iter()
+        .map(|window| Action::SetWindowWidth {
+            id: Some(window.window_id),
+            change: SizeChange::SetProportion(
+                ipc_percent(placement.content_width) * f64::from(window.original_width)
+                    / total_width,
+            ),
+        })
+        .collect()
+}
+
+fn restore_dock_actions(placement: &DockPlacement) -> Vec<Action> {
+    placement
+        .windows
+        .iter()
+        .map(|window| Action::SetWindowWidth {
+            id: Some(window.window_id),
+            change: SizeChange::SetFixed(window.original_width),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +308,30 @@ struct ActivePanel {
     side: Side,
     margin: u32,
     phase: VisibilityPhase,
+    panel_config: PanelConfig,
+    dock: Option<DockPlacement>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DockPlacement {
+    workspace_id: u64,
+    content_width: f64,
+    windows: Vec<DockWindowPlacement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DockWindowPlacement {
+    window_id: u64,
+    column_idx: usize,
+    original_width: i32,
+}
+
+#[derive(Debug, Clone)]
+struct DockColumnCandidate {
+    placement: DockWindowPlacement,
+    is_preferred: bool,
+    focus_secs: u64,
+    focus_nanos: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +343,7 @@ enum VisibilityPhase {
 #[derive(Debug, Clone)]
 struct PanelRuntimeState {
     fixed: bool,
+    docked: bool,
     expanded: bool,
     normal_width: f64,
 }
@@ -224,13 +352,16 @@ impl PanelRuntimeState {
     fn new(normal_width: f64) -> Self {
         Self {
             fixed: false,
+            docked: false,
             expanded: false,
             normal_width,
         }
     }
 
     fn current_width(&self) -> f64 {
-        if self.expanded {
+        if self.docked {
+            DOCKED_WIDTH
+        } else if self.expanded {
             EXPANDED_WIDTH
         } else {
             self.normal_width
@@ -344,6 +475,14 @@ impl State {
                 change,
             } => {
                 self.change_pin(panel.as_deref(), output.as_deref(), change)
+                    .await
+            }
+            ControlCommand::Dock {
+                panel,
+                output,
+                change,
+            } => {
+                self.change_dock(panel.as_deref(), output.as_deref(), change)
                     .await
             }
             ControlCommand::Expand {
@@ -538,24 +677,64 @@ impl State {
             .clone()
             .context("the target workspace has no output")?;
 
-        let expanded = {
+        let (expanded, docked) = {
             let runtime = self
                 .runtime_by_panel
                 .entry(name.into())
                 .or_insert_with(|| PanelRuntimeState::new(panel.width));
             runtime.normal_width = panel.width;
-            runtime.expanded
+            (runtime.expanded, runtime.docked)
         };
         let mut effective_panel = panel.clone();
-        if expanded {
+        if expanded && !docked {
             effective_panel.width = EXPANDED_WIDTH;
         }
 
+        let mut dock = None;
+        let mut dock_host_window_id = None;
         let mut niri = NiriClient::connect().await?;
-        for action in show_actions(&effective_panel, window_id, workspace_id, workspace_height) {
+        let actions = if docked {
+            // Commands can arrive before layout events generated by the
+            // previous command. Read a current snapshot so rapid hide/show or
+            // dock/undock cycles never reuse stale widths or floating state.
+            self.refresh_windows(&mut niri).await?;
+            let panel_window = self
+                .windows
+                .get(&window_id)
+                .context("the panel window disappeared before it could be placed")?;
+            let source_workspace_id = panel_window.workspace_id;
+            let output_width = Self::output_logical_width(&mut niri, &output_name).await?;
+            let (host_window_id, placement) = self.dock_placement(
+                workspace_id,
+                restore_window_id,
+                output_width,
+                panel.margin,
+                None,
+            );
+            dock_host_window_id = host_window_id;
+            let actions = dock_actions(
+                window_id,
+                DockActionContext {
+                    source_workspace_id,
+                    target_workspace_id: workspace_id,
+                    workspace_height: self
+                        .workspace_tiled_height(workspace_id)
+                        .or(workspace_height),
+                    margin: panel.margin,
+                    focus_window_id: host_window_id,
+                },
+                &placement,
+            );
+            dock = Some(placement);
+            actions
+        } else {
+            show_actions(&effective_panel, window_id, workspace_id, workspace_height)
+        };
+        for action in actions {
             niri.action(action).await?;
         }
 
+        let restore_window_id = dock_host_window_id.or(restore_window_id);
         self.active.insert(
             output_name.clone(),
             ActivePanel {
@@ -565,9 +744,15 @@ impl State {
                 workspace_id,
                 restore_window_id,
                 close_animation_ms: panel.close_animation_ms,
-                side: panel.side,
+                side: if docked { Side::Right } else { panel.side },
                 margin: panel.margin,
-                phase: VisibilityPhase::Opening,
+                phase: if docked {
+                    VisibilityPhase::Visible
+                } else {
+                    VisibilityPhase::Opening
+                },
+                panel_config: panel.clone(),
+                dock,
             },
         );
         self.parking_in_flight.remove(&window_id);
@@ -577,6 +762,7 @@ impl State {
             output = output_name,
             window_id,
             workspace_id,
+            docked,
             "panel opened"
         );
         Ok(())
@@ -646,6 +832,172 @@ impl State {
         ))
     }
 
+    async fn change_dock(
+        &mut self,
+        requested_panel: Option<&str>,
+        requested_output: Option<&str>,
+        change: StateChange,
+    ) -> Result<String> {
+        self.ensure_ready()?;
+        let panel = self.panel_name_for_runtime_command(requested_panel, requested_output)?;
+        if self.find_panel_window(&panel).is_none() {
+            bail!("{panel} is not running");
+        }
+        let normal_width = self.config.panels[&panel].width;
+        let current = self
+            .runtime_by_panel
+            .get(&panel)
+            .is_some_and(|runtime| runtime.docked);
+        let docked = change.apply(current);
+
+        if docked != current
+            && let Some((output_name, active)) = self
+                .active
+                .iter()
+                .find(|(_, active)| active.name == panel)
+                .map(|(output, active)| (output.clone(), active.clone()))
+        {
+            if docked {
+                let panel_had_focus = self
+                    .windows
+                    .get(&active.window_id)
+                    .is_some_and(|window| window.is_focused);
+                self.dock_active_panel(
+                    &output_name,
+                    active.workspace_id,
+                    active.restore_window_id,
+                    panel_had_focus,
+                )
+                .await?;
+            } else {
+                self.undock_active_panel(&output_name).await?;
+            }
+        }
+
+        let runtime = self
+            .runtime_by_panel
+            .entry(panel.clone())
+            .or_insert_with(|| PanelRuntimeState::new(normal_width));
+        runtime.docked = docked;
+
+        tracing::info!(panel, docked, "panel dock state changed");
+        Ok(format!(
+            "panel {panel} {}",
+            if docked {
+                "docked at 30%"
+            } else {
+                "restored to floating mode"
+            }
+        ))
+    }
+
+    async fn dock_active_panel(
+        &mut self,
+        output_name: &str,
+        workspace_id: u64,
+        preferred_host_id: Option<u64>,
+        focus_host: bool,
+    ) -> Result<()> {
+        let active = self
+            .active
+            .get(output_name)
+            .cloned()
+            .with_context(|| format!("no panel is associated with {output_name}"))?;
+        let mut niri = NiriClient::connect().await?;
+        self.refresh_windows(&mut niri).await?;
+        let panel_window = self
+            .windows
+            .get(&active.window_id)
+            .cloned()
+            .context("the active panel window no longer exists")?;
+        let output_width = Self::output_logical_width(&mut niri, output_name).await?;
+        let (host_window_id, placement) = self.dock_placement(
+            workspace_id,
+            preferred_host_id,
+            output_width,
+            active.margin,
+            active.dock.as_ref(),
+        );
+        let mut actions = Vec::new();
+        if active.dock.as_ref() != Some(&placement)
+            && let Some(old_dock) = active.dock.as_ref()
+        {
+            actions.extend(restore_dock_actions(old_dock));
+        }
+        actions.extend(dock_actions(
+            active.window_id,
+            DockActionContext {
+                source_workspace_id: panel_window.workspace_id,
+                target_workspace_id: workspace_id,
+                workspace_height: self.workspace_tiled_height(workspace_id),
+                margin: active.margin,
+                focus_window_id: focus_host.then_some(host_window_id).flatten(),
+            },
+            &placement,
+        ));
+
+        for action in actions {
+            niri.action(action).await?;
+        }
+
+        if let Some(active) = self.active.get_mut(output_name) {
+            active.workspace_id = workspace_id;
+            active.restore_window_id = host_window_id;
+            active.side = Side::Right;
+            if panel_window.workspace_id != Some(workspace_id) {
+                active.phase = VisibilityPhase::Opening;
+            }
+            active.dock = Some(placement);
+        }
+        tracing::debug!(
+            panel = active.name,
+            output = output_name,
+            workspace_id,
+            host_window_id,
+            "docked panel synchronized with active workspace"
+        );
+        Ok(())
+    }
+
+    async fn undock_active_panel(&mut self, output_name: &str) -> Result<()> {
+        let active = self
+            .active
+            .get(output_name)
+            .cloned()
+            .with_context(|| format!("no panel is associated with {output_name}"))?;
+        let expanded = self
+            .runtime_by_panel
+            .get(&active.name)
+            .is_some_and(|runtime| runtime.expanded);
+        let mut panel = active.panel_config.clone();
+        if expanded {
+            panel.width = EXPANDED_WIDTH;
+        }
+
+        let mut niri = NiriClient::connect().await?;
+        self.refresh_windows(&mut niri).await?;
+        let mut actions = Vec::new();
+        if let Some(dock) = active.dock.as_ref() {
+            actions.extend(restore_dock_actions(dock));
+        }
+        actions.extend(show_actions(
+            &panel,
+            active.window_id,
+            active.workspace_id,
+            self.workspace_tiled_height(active.workspace_id),
+        ));
+
+        for action in actions {
+            niri.action(action).await?;
+        }
+        if let Some(active) = self.active.get_mut(output_name) {
+            active.dock = None;
+            active.phase = VisibilityPhase::Opening;
+            active.side = panel.side;
+        }
+        Ok(())
+    }
+
     async fn change_expansion(
         &mut self,
         requested_panel: Option<&str>,
@@ -656,6 +1008,13 @@ impl State {
         let panel = self.panel_name_for_runtime_command(requested_panel, requested_output)?;
         if self.find_panel_window(&panel).is_none() {
             bail!("{panel} is not running");
+        }
+        if self
+            .runtime_by_panel
+            .get(&panel)
+            .is_some_and(|runtime| runtime.docked)
+        {
+            bail!("{panel} is docked; undock it before changing its floating width");
         }
         let normal_width = self.config.panels[&panel].width;
         let (expanded, width) = {
@@ -759,6 +1118,10 @@ impl State {
             );
         }
 
+        if let Some(active) = &active {
+            self.restore_dock_host(active).await?;
+        }
+
         if terminate_on_close {
             self.terminate_flatpak(panel, &panel_config.flatpak_id)
                 .await?;
@@ -838,6 +1201,8 @@ impl State {
             );
         }
 
+        self.restore_dock_host(active).await?;
+
         self.park_window(
             active.window_id,
             source_workspace_id,
@@ -847,6 +1212,17 @@ impl State {
             focus_tiling_before_park,
         )
         .await
+    }
+
+    async fn restore_dock_host(&self, active: &ActivePanel) -> Result<()> {
+        let Some(dock) = active.dock.as_ref() else {
+            return Ok(());
+        };
+        let mut niri = NiriClient::connect().await?;
+        for action in restore_dock_actions(dock) {
+            niri.action(action).await?;
+        }
+        Ok(())
     }
 
     fn panel_close_should_animate(
@@ -1023,6 +1399,10 @@ impl State {
                     .map(|runtime| runtime.normal_width)
                     .unwrap_or(self.config.panels[name].width);
                 let expanded = runtime.is_some_and(|runtime| runtime.expanded);
+                let docked = runtime.is_some_and(|runtime| runtime.docked);
+                let current_width = runtime
+                    .map(PanelRuntimeState::current_width)
+                    .unwrap_or(normal_width);
                 json!({
                     "name": name,
                     "flatpak_id": self.config.panels[name].flatpak_id,
@@ -1036,9 +1416,10 @@ impl State {
                     "visible": active.is_some(),
                     "output": active.map(|active| &active.output_name),
                     "fixed": runtime.is_some_and(|runtime| runtime.fixed),
+                    "docked": docked,
                     "expanded": expanded,
                     "normal_width": normal_width,
-                    "current_width": if expanded { EXPANDED_WIDTH } else { normal_width },
+                    "current_width": current_width,
                 })
             })
             .collect::<Vec<_>>();
@@ -1068,6 +1449,28 @@ impl State {
             bail!("niri state is not available yet; try again in a moment");
         }
         Ok(())
+    }
+
+    async fn refresh_windows(&mut self, niri: &mut NiriClient) -> Result<()> {
+        let Response::Windows(windows) = niri.request(Request::Windows).await? else {
+            bail!("niri returned an unexpected response while reading windows");
+        };
+        self.windows = windows
+            .into_iter()
+            .map(|window| (window.id, window))
+            .collect();
+        Ok(())
+    }
+
+    async fn output_logical_width(niri: &mut NiriClient, output_name: &str) -> Result<f64> {
+        let Response::Outputs(outputs) = niri.request(Request::Outputs).await? else {
+            bail!("niri returned an unexpected response while reading outputs");
+        };
+        outputs
+            .get(output_name)
+            .and_then(|output| output.logical)
+            .map(|logical| f64::from(logical.width))
+            .with_context(|| format!("niri did not report logical geometry for {output_name}"))
     }
 
     fn focused_workspace(&self) -> Option<&Workspace> {
@@ -1191,6 +1594,167 @@ impl State {
                 )
             })
             .map(|window| window.id)
+    }
+
+    fn dock_placement(
+        &self,
+        workspace_id: u64,
+        preferred_host_id: Option<u64>,
+        output_width: f64,
+        margin: u32,
+        previous: Option<&DockPlacement>,
+    ) -> (Option<u64>, DockPlacement) {
+        let host_window_id = preferred_host_id
+            .filter(|id| self.is_regular_tiled_window_on(*id, workspace_id))
+            .or_else(|| self.regular_tiled_window_id(workspace_id, None));
+        let previous = previous.filter(|placement| placement.workspace_id == workspace_id);
+
+        let mut by_column = HashMap::<usize, DockColumnCandidate>::new();
+        for window in self.windows.values().filter(|window| {
+            window.workspace_id == Some(workspace_id)
+                && !window.is_floating
+                && !self.is_configured_panel_window(window)
+        }) {
+            let Some((column_idx, _)) = window.layout.pos_in_scrolling_layout else {
+                continue;
+            };
+            let current_width = window.layout.tile_size.0.round() as i32;
+            if current_width <= 0 {
+                continue;
+            }
+            let original_width = previous
+                .and_then(|placement| {
+                    placement
+                        .windows
+                        .iter()
+                        .find(|saved| saved.column_idx == column_idx)
+                })
+                .map_or(current_width, |saved| saved.original_width);
+            let timestamp = window.focus_timestamp;
+            let candidate = DockColumnCandidate {
+                placement: DockWindowPlacement {
+                    window_id: window.id,
+                    column_idx,
+                    original_width,
+                },
+                is_preferred: Some(window.id) == host_window_id,
+                focus_secs: timestamp.map_or(0, |value| value.secs),
+                focus_nanos: timestamp.map_or(0, |value| value.nanos),
+            };
+            let rank = |candidate: &DockColumnCandidate| {
+                (
+                    candidate.is_preferred,
+                    candidate.focus_secs,
+                    candidate.focus_nanos,
+                )
+            };
+            match by_column.entry(column_idx) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if rank(&candidate) > rank(entry.get()) {
+                        entry.insert(candidate);
+                    }
+                }
+            }
+        }
+
+        let mut candidates = by_column.into_values().collect::<Vec<_>>();
+        candidates.sort_by_key(|candidate| candidate.placement.column_idx);
+        let Some(host_idx) = candidates
+            .iter()
+            .position(|candidate| candidate.is_preferred)
+        else {
+            return (
+                host_window_id,
+                DockPlacement {
+                    workspace_id,
+                    content_width: dock_content_width(output_width, margin),
+                    windows: Vec::new(),
+                },
+            );
+        };
+
+        if let Some(previous) = previous
+            && previous
+                .windows
+                .iter()
+                .any(|window| window.column_idx == candidates[host_idx].placement.column_idx)
+            && previous.windows.iter().all(|saved| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.placement.column_idx == saved.column_idx)
+            })
+        {
+            let windows = previous
+                .windows
+                .iter()
+                .filter_map(|saved| {
+                    candidates
+                        .iter()
+                        .find(|candidate| candidate.placement.column_idx == saved.column_idx)
+                        .map(|candidate| DockWindowPlacement {
+                            window_id: candidate.placement.window_id,
+                            ..*saved
+                        })
+                })
+                .collect();
+            return (
+                host_window_id,
+                DockPlacement {
+                    workspace_id,
+                    content_width: dock_content_width(output_width, margin),
+                    windows,
+                },
+            );
+        }
+
+        let mut left = host_idx;
+        let mut right = host_idx;
+        let mut total_width = f64::from(candidates[host_idx].placement.original_width);
+        loop {
+            let mut neighbors = Vec::with_capacity(2);
+            if left > 0
+                && candidates[left - 1].placement.column_idx + 1
+                    == candidates[left].placement.column_idx
+            {
+                neighbors.push((true, left - 1));
+            }
+            if right + 1 < candidates.len()
+                && candidates[right].placement.column_idx + 1
+                    == candidates[right + 1].placement.column_idx
+            {
+                neighbors.push((false, right + 1));
+            }
+            neighbors.sort_by_key(|(_, idx)| {
+                (candidates[*idx].focus_secs, candidates[*idx].focus_nanos)
+            });
+            let Some((is_left, idx)) = neighbors.into_iter().rev().find(|(_, idx)| {
+                total_width + f64::from(candidates[*idx].placement.original_width)
+                    <= output_width + 1.0
+            }) else {
+                break;
+            };
+            total_width += f64::from(candidates[idx].placement.original_width);
+            if is_left {
+                left = idx;
+            } else {
+                right = idx;
+            }
+        }
+
+        (
+            host_window_id,
+            DockPlacement {
+                workspace_id,
+                content_width: dock_content_width(output_width, margin),
+                windows: candidates[left..=right]
+                    .iter()
+                    .map(|candidate| candidate.placement)
+                    .collect(),
+            },
+        )
     }
 
     fn rightward_parking_moves(
@@ -1390,7 +1954,7 @@ impl State {
     fn panel_is_fixed(&self, panel: &str) -> bool {
         self.runtime_by_panel
             .get(panel)
-            .is_some_and(|runtime| runtime.fixed)
+            .is_some_and(|runtime| runtime.fixed || runtime.docked)
     }
 
     fn mark_focused_panel_visible(&mut self, focused_id: Option<u64>) {
@@ -1403,6 +1967,19 @@ impl State {
             .find(|active| active.window_id == focused_id)
         {
             active.phase = VisibilityPhase::Visible;
+        }
+    }
+
+    fn mark_placed_panels_visible(&mut self) {
+        for active in self.active.values_mut() {
+            if active.phase == VisibilityPhase::Opening
+                && self
+                    .windows
+                    .get(&active.window_id)
+                    .is_some_and(|window| window.workspace_id == Some(active.workspace_id))
+            {
+                active.phase = VisibilityPhase::Visible;
+            }
         }
     }
 
@@ -1551,6 +2128,13 @@ impl State {
             Event::WorkspaceActivated { id, .. } => Some(*id),
             _ => None,
         };
+        let workspace_active_window_change = match &event {
+            Event::WorkspaceActiveWindowChanged {
+                workspace_id,
+                active_window_id,
+            } => Some((*workspace_id, *active_window_id)),
+            _ => None,
+        };
         let closed_window = match &event {
             Event::WindowClosed { id } => Some(*id),
             _ => None,
@@ -1576,6 +2160,7 @@ impl State {
         };
 
         self.apply_niri_event(event);
+        self.mark_placed_panels_visible();
 
         let focused_panel_id = self
             .windows
@@ -1590,6 +2175,13 @@ impl State {
 
         for output in self.active_outputs_to_clear(closed_window) {
             if let Some(active) = self.active.remove(&output) {
+                if let Err(error) = self.restore_dock_host(&active).await {
+                    tracing::warn!(
+                        panel = active.name,
+                        %error,
+                        "failed to restore dock host after panel disappeared"
+                    );
+                }
                 tracing::info!(
                     panel = active.name,
                     output,
@@ -1626,11 +2218,58 @@ impl State {
             }
         }
 
-        if let Some(workspace_id) = workspace_change
-            && let Some(output_name) = self.output_to_close_after_workspace_change(workspace_id)
-            && let Err(error) = self.hide_output(&output_name, HideTrigger::FocusLost).await
+        if let Some(workspace_id) = workspace_change {
+            let docked_output = self
+                .workspaces
+                .get(&workspace_id)
+                .and_then(|workspace| workspace.output.clone())
+                .filter(|output| {
+                    self.active.get(output).is_some_and(|active| {
+                        self.runtime_by_panel
+                            .get(&active.name)
+                            .is_some_and(|runtime| runtime.docked)
+                    })
+                });
+            if let Some(output_name) = docked_output {
+                let preferred_host_id = self
+                    .workspaces
+                    .get(&workspace_id)
+                    .and_then(|workspace| workspace.active_window_id);
+                if let Err(error) = self
+                    .dock_active_panel(&output_name, workspace_id, preferred_host_id, false)
+                    .await
+                {
+                    tracing::warn!(%error, "failed to move docked panel to active workspace");
+                }
+            } else if let Some(output_name) =
+                self.output_to_close_after_workspace_change(workspace_id)
+                && let Err(error) = self.hide_output(&output_name, HideTrigger::FocusLost).await
+            {
+                tracing::warn!(%error, "failed to close panel after workspace focus loss");
+            }
+        }
+
+        if let Some((workspace_id, active_window_id)) = workspace_active_window_change
+            && let Some(host_window_id) =
+                active_window_id.filter(|id| self.is_regular_tiled_window_on(*id, workspace_id))
+            && let Some(output_name) = self
+                .workspaces
+                .get(&workspace_id)
+                .filter(|workspace| workspace.is_active)
+                .and_then(|workspace| workspace.output.clone())
+            && self.active.get(&output_name).is_some_and(|active| {
+                active.workspace_id == workspace_id
+                    && active.restore_window_id != Some(host_window_id)
+                    && self
+                        .runtime_by_panel
+                        .get(&active.name)
+                        .is_some_and(|runtime| runtime.docked)
+            })
+            && let Err(error) = self
+                .dock_active_panel(&output_name, workspace_id, Some(host_window_id), false)
+                .await
         {
-            tracing::warn!(%error, "failed to close panel after workspace focus loss");
+            tracing::warn!(%error, "failed to pair docked panel with active window");
         }
     }
 
@@ -1908,6 +2547,11 @@ mod tests {
         State::new(config, PathBuf::new())
     }
 
+    fn panel_config(name: &str) -> PanelConfig {
+        let config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        config.panels[name].clone()
+    }
+
     fn workspace(id: u64, idx: u8, name: Option<&str>, active: bool) -> Workspace {
         workspace_on(id, idx, name, "DP-1", active, active)
     }
@@ -2090,6 +2734,211 @@ mod tests {
     }
 
     #[test]
+    fn docking_builds_a_floating_thirty_percent_panel_and_seventy_percent_content() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: vec![DockWindowPlacement {
+                window_id: 11,
+                column_idx: 1,
+                original_width: 1912,
+            }],
+        };
+        let actions = dock_actions(
+            42,
+            DockActionContext {
+                source_workspace_id: Some(7),
+                target_workspace_id: 7,
+                workspace_height: Some(1032),
+                margin: 4,
+                focus_window_id: Some(11),
+            },
+            &placement,
+        );
+
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::MoveWindowToFloating { id: Some(42) },
+                Action::SetWindowWidth {
+                    id: Some(42),
+                    change: SizeChange::SetProportion(30.0),
+                },
+                Action::SetWindowHeight {
+                    id: Some(42),
+                    change: SizeChange::SetFixed(1032),
+                },
+                Action::MoveFloatingWindow {
+                    id: Some(42),
+                    x: PositionChange::SetProportion(70.0),
+                    y: PositionChange::SetFixed(4.0),
+                },
+                Action::MoveFloatingWindow {
+                    id: Some(42),
+                    x: PositionChange::AdjustFixed(-4.0),
+                    y: PositionChange::AdjustFixed(0.0),
+                },
+                Action::SetWindowWidth {
+                    id: Some(11),
+                    change: SizeChange::SetProportion(70.0),
+                },
+                Action::FocusWindow { id: 11 },
+            ]
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::MoveWindowToTiling { .. }))
+        );
+    }
+
+    #[test]
+    fn dock_follows_a_workspace_without_stealing_focus() {
+        let placement = DockPlacement {
+            workspace_id: 8,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: vec![DockWindowPlacement {
+                window_id: 21,
+                column_idx: 1,
+                original_width: 1600,
+            }],
+        };
+        let actions = dock_actions(
+            42,
+            DockActionContext {
+                source_workspace_id: Some(7),
+                target_workspace_id: 8,
+                workspace_height: None,
+                margin: 0,
+                focus_window_id: None,
+            },
+            &placement,
+        );
+
+        assert!(matches!(
+            actions[0],
+            Action::MoveWindowToWorkspace {
+                window_id: Some(42),
+                reference: WorkspaceReferenceArg::Id(8),
+                focus: false,
+            }
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::MoveWindowToFloating { id: Some(42) }
+        ));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::FocusWindow { .. }
+                | Action::FocusTiling {}
+                | Action::MoveWindowToTiling { .. }
+                | Action::CenterVisibleColumns {}
+        )));
+    }
+
+    #[test]
+    fn dock_preserves_the_ratio_of_two_side_by_side_windows() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: vec![
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 800,
+                },
+                DockWindowPlacement {
+                    window_id: 21,
+                    column_idx: 2,
+                    original_width: 1200,
+                },
+            ],
+        };
+        let actions = resize_dock_content_actions(&placement);
+
+        assert!(matches!(
+            actions[0],
+            Action::SetWindowWidth {
+                id: Some(11),
+                change: SizeChange::SetProportion(28.0),
+            }
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::SetWindowWidth {
+                id: Some(21),
+                change: SizeChange::SetProportion(42.0),
+            }
+        ));
+    }
+
+    #[test]
+    fn undocking_restores_every_resized_window() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: vec![
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 800,
+                },
+                DockWindowPlacement {
+                    window_id: 21,
+                    column_idx: 2,
+                    original_width: 1200,
+                },
+            ],
+        };
+        let actions = restore_dock_actions(&placement);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::SetWindowWidth {
+                    id: Some(11),
+                    change: SizeChange::SetFixed(800),
+                },
+                Action::SetWindowWidth {
+                    id: Some(21),
+                    change: SizeChange::SetFixed(1200),
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn empty_dock_placement_has_no_content_resize_actions() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: Vec::new(),
+        };
+        assert!(resize_dock_content_actions(&placement).is_empty());
+        assert!(restore_dock_actions(&placement).is_empty());
+    }
+
+    #[test]
+    fn single_dock_window_receives_all_seventy_percent() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: vec![DockWindowPlacement {
+                window_id: 11,
+                column_idx: 1,
+                original_width: 1280,
+            }],
+        };
+        assert!(matches!(
+            resize_dock_content_actions(&placement).as_slice(),
+            [Action::SetWindowWidth {
+                id: Some(11),
+                change: SizeChange::SetProportion(70.0),
+            }]
+        ));
+    }
+
+    #[test]
     fn floating_actions_use_ipc_percentages_and_never_tile_or_maximize() {
         let state = test_state();
         let panel = &state.config.panels["obsidian"];
@@ -2191,6 +3040,8 @@ mod tests {
             side: Side::Right,
             margin: 4,
             phase: VisibilityPhase::Visible,
+            panel_config: panel_config("obsidian"),
+            dock: None,
         };
 
         assert!(state.panel_close_should_animate(&active, &panel_window, 7));
@@ -2221,6 +3072,13 @@ mod tests {
     fn right_position_uses_the_actual_client_constrained_width() {
         assert_eq!(right_panel_x(1920.0, 921.0, 16), 983.0);
         assert_eq!(right_panel_x(800.0, 900.0, 16), 0.0);
+    }
+
+    #[test]
+    fn dock_content_reserves_the_floating_panels_right_margin() {
+        let width = dock_content_width(1920.0, 4);
+        assert!((width - 0.697_916_666_666_666_6).abs() < f64::EPSILON);
+        assert_eq!(dock_content_width(1920.0, 0), DOCKED_CONTENT_WIDTH);
     }
 
     #[test]
@@ -2283,6 +3141,100 @@ mod tests {
     }
 
     #[test]
+    fn dock_placement_keeps_two_visible_columns_side_by_side() {
+        let mut state = test_state();
+        state.workspaces.insert(7, workspace(7, 1, None, true));
+
+        let mut left = window(11, Some("browser"), 7);
+        left.layout.pos_in_scrolling_layout = Some((1, 1));
+        left.layout.tile_size.0 = 954.0;
+        state.windows.insert(11, left);
+
+        let mut right = window(12, Some("terminal"), 7);
+        right.layout.pos_in_scrolling_layout = Some((2, 1));
+        right.layout.tile_size.0 = 954.0;
+        state.windows.insert(12, right);
+
+        let (host, placement) = state.dock_placement(7, Some(12), 1920.0, 0, None);
+        assert_eq!(host, Some(12));
+        assert_eq!(
+            placement.windows,
+            vec![
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 954,
+                },
+                DockWindowPlacement {
+                    window_id: 12,
+                    column_idx: 2,
+                    original_width: 954,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dock_placement_reuses_original_widths_until_workspace_restore() {
+        let mut state = test_state();
+        state.workspaces.insert(7, workspace(7, 1, None, true));
+
+        let mut left = window(11, Some("browser"), 7);
+        left.layout.pos_in_scrolling_layout = Some((1, 1));
+        left.layout.tile_size.0 = 670.0;
+        state.windows.insert(11, left);
+
+        let mut right = window(12, Some("terminal"), 7);
+        right.layout.pos_in_scrolling_layout = Some((2, 1));
+        right.layout.tile_size.0 = 1000.0;
+        state.windows.insert(12, right);
+
+        let previous = DockPlacement {
+            workspace_id: 7,
+            content_width: DOCKED_CONTENT_WIDTH,
+            windows: vec![
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 900,
+                },
+                DockWindowPlacement {
+                    window_id: 12,
+                    column_idx: 2,
+                    original_width: 1010,
+                },
+            ],
+        };
+        let (_, placement) = state.dock_placement(7, Some(11), 1920.0, 0, Some(&previous));
+        assert_eq!(placement, previous);
+    }
+
+    #[test]
+    fn hidden_panel_column_does_not_join_separate_content_columns() {
+        let mut state = test_state();
+        state.workspaces.insert(7, workspace(7, 1, None, true));
+
+        let mut host = window(11, Some("browser"), 7);
+        host.layout.pos_in_scrolling_layout = Some((1, 1));
+        host.layout.tile_size.0 = 800.0;
+        state.windows.insert(11, host);
+
+        let mut hidden_panel = window(42, Some("ticktick"), 7);
+        hidden_panel.layout.pos_in_scrolling_layout = Some((2, 1));
+        hidden_panel.layout.tile_size.0 = 500.0;
+        state.windows.insert(42, hidden_panel);
+
+        let mut separate = window(12, Some("terminal"), 7);
+        separate.layout.pos_in_scrolling_layout = Some((3, 1));
+        separate.layout.tile_size.0 = 800.0;
+        state.windows.insert(12, separate);
+
+        let (_, placement) = state.dock_placement(7, Some(11), 1920.0, 0, None);
+        assert_eq!(placement.windows.len(), 1);
+        assert_eq!(placement.windows[0].window_id, 11);
+    }
+
+    #[test]
     fn parking_counts_columns_to_the_right_of_the_insertion_target() {
         let mut state = test_state();
         state.workspaces.insert(7, workspace(7, 1, None, true));
@@ -2332,6 +3284,8 @@ mod tests {
                 side: Side::Right,
                 margin: 16,
                 phase: VisibilityPhase::Opening,
+                panel_config: panel_config("obsidian"),
+                dock: None,
             },
         );
         state.windows.insert(5, window(5, Some("obsidian"), 99));
@@ -2390,6 +3344,8 @@ mod tests {
                 side: Side::Right,
                 margin: 4,
                 phase: VisibilityPhase::Visible,
+                panel_config: panel_config("ticktick"),
+                dock: None,
             },
         );
         state.active.insert(
@@ -2404,6 +3360,8 @@ mod tests {
                 side: Side::Right,
                 margin: 4,
                 phase: VisibilityPhase::Visible,
+                panel_config: panel_config("obsidian"),
+                dock: None,
             },
         );
 
@@ -2438,12 +3396,15 @@ mod tests {
                 side: Side::Right,
                 margin: 4,
                 phase: VisibilityPhase::Visible,
+                panel_config: panel_config("ticktick"),
+                dock: None,
             },
         );
         state.runtime_by_panel.insert(
             "ticktick".into(),
             PanelRuntimeState {
                 fixed: true,
+                docked: false,
                 expanded: false,
                 normal_width: 0.60,
             },
@@ -2474,6 +3435,8 @@ mod tests {
                 side: Side::Right,
                 margin: 4,
                 phase: VisibilityPhase::Visible,
+                panel_config: panel_config("obsidian"),
+                dock: None,
             },
         );
         assert_eq!(state.output_to_close_after_focus_change(None), None);
@@ -2501,6 +3464,8 @@ mod tests {
                 side: Side::Right,
                 margin: 4,
                 phase: VisibilityPhase::Visible,
+                panel_config: panel_config("ticktick"),
+                dock: None,
             },
         );
 
@@ -2512,6 +3477,7 @@ mod tests {
             "ticktick".into(),
             PanelRuntimeState {
                 fixed: true,
+                docked: false,
                 expanded: false,
                 normal_width: 0.60,
             },
@@ -2567,6 +3533,7 @@ mod tests {
             "obsidian".into(),
             PanelRuntimeState {
                 fixed: true,
+                docked: false,
                 expanded: true,
                 normal_width: 0.55,
             },
@@ -2574,6 +3541,7 @@ mod tests {
 
         let runtime = &state.runtime_by_panel["obsidian"];
         assert!(runtime.fixed);
+        assert!(!runtime.docked);
         assert!(runtime.expanded);
         assert_eq!(runtime.current_width(), EXPANDED_WIDTH);
         assert!(!state.runtime_by_panel.contains_key("DP-1"));
@@ -2586,6 +3554,7 @@ mod tests {
             "obsidian".into(),
             PanelRuntimeState {
                 fixed: true,
+                docked: false,
                 expanded: true,
                 normal_width: 0.55,
             },
@@ -2604,5 +3573,33 @@ mod tests {
         assert_eq!(panel["normal_width"], 0.55);
         assert_eq!(panel["current_width"], EXPANDED_WIDTH);
         assert!(panel.get("output").is_some());
+    }
+
+    #[test]
+    fn status_reports_docked_width_independently_from_floating_width() {
+        let mut state = test_state();
+        state.runtime_by_panel.insert(
+            "obsidian".into(),
+            PanelRuntimeState {
+                fixed: false,
+                docked: true,
+                expanded: false,
+                normal_width: 0.55,
+            },
+        );
+
+        let reply = state.status(None);
+        let panel = reply.data.unwrap()["panels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|panel| panel["name"] == "obsidian")
+            .unwrap()
+            .clone();
+        assert_eq!(panel["fixed"], false);
+        assert_eq!(panel["docked"], true);
+        assert_eq!(panel["normal_width"], 0.55);
+        assert_eq!(panel["current_width"], DOCKED_WIDTH);
+        assert!(state.panel_is_fixed("obsidian"));
     }
 }

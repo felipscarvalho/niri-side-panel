@@ -10,6 +10,7 @@ PluginComponent {
 
     property string activePanel: ""
     property bool activeFixed: false
+    property bool activeDocked: false
     property bool activeExpanded: false
     property var runningPanels: ({})
     property bool daemonOnline: false
@@ -69,6 +70,7 @@ PluginComponent {
             if (exitCode !== 0) {
                 activePanel = "";
                 activeFixed = false;
+                activeDocked = false;
                 activeExpanded = false;
                 runningPanels = ({});
                 return;
@@ -77,17 +79,20 @@ PluginComponent {
                 const reply = JSON.parse(stdout);
                 const nextActivePanel = reply.data?.active || "";
                 let nextActiveFixed = false;
+                let nextActiveDocked = false;
                 let nextActiveExpanded = false;
                 const nextRunningPanels = {};
                 for (const panel of reply.data?.panels || []) {
                     nextRunningPanels[panel.name] = panel.running === true;
                     if (panel.name === nextActivePanel) {
                         nextActiveFixed = panel.fixed === true;
+                        nextActiveDocked = panel.docked === true;
                         nextActiveExpanded = panel.expanded === true;
                     }
                 }
                 activePanel = nextActivePanel;
                 activeFixed = nextActiveFixed;
+                activeDocked = nextActiveDocked;
                 activeExpanded = nextActiveExpanded;
                 runningPanels = nextRunningPanels;
                 errorText = "";
@@ -95,6 +100,7 @@ PluginComponent {
                 daemonOnline = false;
                 activePanel = "";
                 activeFixed = false;
+                activeDocked = false;
                 activeExpanded = false;
                 runningPanels = ({});
             }
@@ -283,6 +289,7 @@ PluginComponent {
             : (actionMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainerHigh)
         border.width: selected ? 0 : 1
         border.color: Theme.outlineLight
+        opacity: enabled ? 1 : 0.45
 
         Row {
             anchors.centerIn: parent
@@ -309,7 +316,7 @@ PluginComponent {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            enabled: !root.busy
+            enabled: actionButton.enabled && !root.busy
             onClicked: actionButton.triggered()
         }
     }
@@ -349,7 +356,7 @@ PluginComponent {
         PopoutComponent {
             headerText: "Side panels"
             detailsText: root.daemonOnline
-                ? "Floating application panels on " + (root.outputName || "the focused output")
+                ? "Application panels on " + (root.outputName || "the focused output")
                 : "Daemon offline — start niri-side-panel daemon"
             showCloseButton: true
 
@@ -357,25 +364,40 @@ PluginComponent {
                 width: parent.width
                 spacing: Theme.spacingM
 
-                Row {
+                Column {
                     width: parent.width
-                    height: visible ? 44 : 0
+                    height: visible ? 100 : 0
                     visible: root.activePanel !== ""
                     spacing: Theme.spacingM
 
-                    RuntimeActionButton {
-                        width: (parent.width - parent.spacing) / 2
-                        label: root.activeFixed ? "Pinned" : "Pin"
-                        iconName: root.activeFixed ? "keep_off" : "push_pin"
-                        selected: root.activeFixed
-                        onTriggered: root.changeRuntimeState("pin")
+                    Row {
+                        width: parent.width
+                        height: 44
+                        spacing: Theme.spacingM
+
+                        RuntimeActionButton {
+                            width: (parent.width - parent.spacing) / 2
+                            label: root.activeFixed ? "Pinned" : "Pin"
+                            iconName: root.activeFixed ? "keep_off" : "push_pin"
+                            selected: root.activeFixed
+                            onTriggered: root.changeRuntimeState("pin")
+                        }
+
+                        RuntimeActionButton {
+                            width: (parent.width - parent.spacing) / 2
+                            label: root.activeDocked ? "Docked" : "Dock 30%"
+                            iconName: root.activeDocked ? "view_sidebar" : "dock_to_right"
+                            selected: root.activeDocked
+                            onTriggered: root.changeRuntimeState("dock")
+                        }
                     }
 
                     RuntimeActionButton {
-                        width: (parent.width - parent.spacing) / 2
+                        width: parent.width
                         label: root.activeExpanded ? "Restore" : "Expand to 95%"
                         iconName: root.activeExpanded ? "close_fullscreen" : "open_in_full"
                         selected: root.activeExpanded
+                        enabled: !root.activeDocked
                         onTriggered: root.changeRuntimeState("expand")
                     }
                 }

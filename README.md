@@ -14,6 +14,12 @@ Os estados fixado e expandido pertencem à aplicação, não ao output. Eles
 acompanham sua janela quando ela é movida para outra tela, sobrevivem enquanto a
 aplicação permanece aberta e não são gravados na configuração.
 
+O modo dock mantém a aplicação floating, fixa em 30% à direita, e distribui os
+70% restantes proporcionalmente entre as colunas tiled que já estavam visíveis.
+Ele acompanha o workspace ativo do output em que foi habilitado, restaurando as
+larguras do workspace anterior antes de sair. Trocar o foco para outro output não
+move o dock entre telas.
+
 ## Como funciona
 
 O niri não possui uma API de plugins dentro do compositor. Por isso, este
@@ -26,6 +32,12 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 5. transforma-a em floating, aplica largura e altura e a ancora na borda;
 6. ao fechar, transforma o painel na última coluna tiled à direita e restaura
    imediatamente o foco anterior, sem deixar a viewport no painel.
+
+Quando o modo dock está habilitado, o passo 5 mantém o painel floating em 30% e
+redimensiona o conjunto tiled visível para ocupar os outros 70%. Duas janelas
+lado a lado preservam sua proporção dentro desse espaço. Ao trocar de workspace,
+o daemon restaura todas as larguras anteriores, move o painel com `focus=false`
+e aplica o mesmo arranjo ao novo workspace.
 
 O daemon não encerra as aplicações ao esconder seus painéis. Elas continuam
 abertas no último workspace em que foram usadas, então as próximas aberturas são
@@ -138,8 +150,9 @@ Abra as configurações do DMS, habilite **Niri Side Panels** e adicione o widge
 Cada instância do widget usa o nome da sua própria tela e controla somente o
 painel daquele output. Quando uma aplicação está aberta, o botão de energia ao
 lado do item solicita que o niri feche sua janela sem precisar focá-la primeiro.
-Quando há um painel ativo, ações no topo do popout permitem fixar a aplicação ou
-expandir sua largura temporariamente para 95% da área útil.
+Quando há um painel ativo, ações no topo do popout permitem fixar a aplicação,
+acoplá-la como painel floating de 30% ou expandir sua largura temporariamente
+para 95% da área útil.
 
 As configurações do plugin no DMS controlam:
 
@@ -165,8 +178,10 @@ niri-side-panel toggle discord
 niri-side-panel hide
 niri-side-panel close obsidian
 niri-side-panel pin obsidian toggle
+niri-side-panel dock obsidian toggle
 niri-side-panel expand obsidian toggle
 niri-side-panel pin-active toggle
+niri-side-panel dock-active toggle
 niri-side-panel expand-active toggle
 niri-side-panel status
 niri-side-panel --json status
@@ -186,13 +201,15 @@ niri-side-panel --output HDMI-A-1 --json status
 
 O status JSON mantém `active` para o output selecionado e também expõe
 `active_by_output` com todos os painéis visíveis. Cada item de `panels` inclui
-`fixed`, `expanded`, `normal_width` e `current_width`; esses valores pertencem à
-aplicação.
+`fixed`, `docked`, `expanded`, `normal_width` e `current_width`; esses valores
+pertencem à aplicação.
 
-`pin` e `expand` aceitam `toggle`, `on` ou `off`. As variantes `pin-active` e
-`expand-active` resolvem a aplicação associada ao output selecionado, mas
-alteram o estado global daquela aplicação. Expandir não usa fullscreen: a janela
-continua floating e ancorada à borda.
+`pin`, `dock` e `expand` aceitam `toggle`, `on` ou `off`. As variantes
+`pin-active`, `dock-active` e `expand-active` resolvem a aplicação associada ao
+output selecionado, mas alteram o estado global daquela aplicação. `pin` mantém
+o painel floating no workspace original. `dock` fixa o painel floating em 30% à
+direita e o leva ao workspace ativo daquele output. Expandir não usa fullscreen
+e fica indisponível enquanto o dock estiver ligado.
 
 Também é possível sobrescrever propriedades por chamada:
 
@@ -293,9 +310,9 @@ O fechamento por perda de foco é orientado diretamente pelos eventos do niri e
 não possui atraso configurável. `auto_hide_delay_ms` e `auto_hide` de arquivos
 antigos ainda são aceitos para permitir a atualização, mas são ignorados.
 
-Fixar ou expandir uma aplicação não altera este arquivo. Os estados continuam
-ao esconder e reabrir sua janela, mas são descartados quando a aplicação é
-encerrada ou o daemon reinicia.
+Fixar, acoplar ou expandir uma aplicação não altera este arquivo. Os estados
+continuam ao esconder e reabrir sua janela, mas são descartados quando a
+aplicação é encerrada ou o daemon reinicia.
 
 `terminate_on_close = true` faz o botão de energia encerrar todas as instâncias
 do Flatpak com `flatpak kill`. Essa opção vem habilitada para o Discord porque
@@ -320,5 +337,8 @@ fechar apenas sua janela mantém o processo ativo na bandeja.
 - Painéis diferentes podem ficar abertos ao mesmo tempo em outputs diferentes.
   Uma mesma janela não pode existir simultaneamente em duas telas; chamar o
   mesmo painel em outro output move-o para a nova tela.
+- O dock restaura em pixels as larguras de todas as colunas que redimensionou.
+  Mudanças manuais feitas enquanto elas dividem os 70% são substituídas pelas
+  larguras originais ao trocar de workspace ou desligar o dock.
 - Uma atualização futura do protocolo IPC do niri pode exigir atualizar a
   versão fixada da crate `niri-ipc`.

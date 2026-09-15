@@ -1,7 +1,7 @@
 {
   "id": "niriSidePanel",
   "name": "Niri Side Panels",
-  "description": "Open TickTick, Obsidian, Readest, and Discord as floating side panels",
+  "description": "Open applications as floating side panels with an optional 30% dock",
   "version": "1.2.1",
   "author": "niri-side-panel",
   "type": "widget",
