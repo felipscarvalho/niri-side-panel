@@ -35,6 +35,12 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 6. ao fechar, transforma o painel na última coluna tiled à direita e restaura
    imediatamente o foco anterior, sem deixar a viewport no painel.
 
+Depois que uma janela é escolhida como painel principal, o daemon preserva sua
+identidade. Outras janelas abertas pelo mesmo aplicativo, como configurações e
+pop-outs, permanecem independentes: elas abrem como floating com 60% × 70%, são
+centralizadas e recebem foco normalmente, sem serem transformadas em painéis ou
+estacionadas.
+
 Quando o modo dock está habilitado, o passo 5 mantém o painel floating com pelo
 menos 30% e redimensiona o conjunto tiled visível para ocupar o espaço restante.
 Duas janelas lado a lado preservam sua proporção dentro desse espaço. Ao trocar
@@ -339,8 +345,10 @@ fechar apenas sua janela mantém o processo ativo na bandeja.
   do workspace. Aplicações ainda podem impor um tamanho mínimo; o daemon usa a
   largura real informada pelo niri para preservar a margem e manter a janela
   inteira visível.
-- O matcher escolhe a janela mais recentemente usada quando uma aplicação
-  possui várias janelas com o mesmo `app_id`.
+- Na primeira ativação, o matcher prioriza uma janela tiled; entre janelas
+  floating, prefere a mais alta e depois a mais recentemente usada. A partir
+  daí, o daemon mantém a identidade da janela principal e trata as demais com o
+  mesmo `app_id` como janelas auxiliares.
 - Painéis diferentes podem ficar abertos ao mesmo tempo em outputs diferentes.
   Uma mesma janela não pode existir simultaneamente em duas telas; chamar o
   mesmo painel em outro output move-o para a nova tela.

@@ -23,10 +23,13 @@ use crate::protocol::{self, ControlCommand, ControlReply, StateChange};
 
 const PARKING_GRACE: Duration = Duration::from_millis(800);
 const DOCK_SETTLE_DELAY: Duration = Duration::from_millis(200);
+const AUXILIARY_SETTLE_DELAY: Duration = Duration::from_millis(100);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPANDED_WIDTH: f64 = 0.95;
 const DOCKED_WIDTH: f64 = 0.30;
 const MAX_DOCKED_WIDTH: f64 = 0.50;
+const AUXILIARY_WIDTH: f64 = 0.60;
+const AUXILIARY_HEIGHT: f64 = 0.70;
 
 fn ipc_percent(fraction: f64) -> f64 {
     fraction * 100.0
@@ -333,6 +336,26 @@ fn close_application_action(window_id: u64) -> Action {
     }
 }
 
+fn auxiliary_window_actions(window_id: u64) -> [Action; 5] {
+    [
+        Action::MoveWindowToFloating {
+            id: Some(window_id),
+        },
+        Action::SetWindowWidth {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(ipc_percent(AUXILIARY_WIDTH)),
+        },
+        Action::SetWindowHeight {
+            id: Some(window_id),
+            change: SizeChange::SetProportion(ipc_percent(AUXILIARY_HEIGHT)),
+        },
+        Action::CenterWindow {
+            id: Some(window_id),
+        },
+        Action::FocusWindow { id: window_id },
+    ]
+}
+
 #[derive(Debug, Clone)]
 struct ActivePanel {
     name: String,
@@ -451,6 +474,7 @@ struct State {
     windows: HashMap<u64, Window>,
     workspaces: HashMap<u64, Workspace>,
     active: HashMap<String, ActivePanel>,
+    panel_window_ids: HashMap<String, u64>,
     runtime_by_panel: HashMap<String, PanelRuntimeState>,
     pending: HashMap<String, PendingPanel>,
     parking_in_flight: HashMap<u64, Instant>,
@@ -465,6 +489,7 @@ impl State {
             windows: HashMap::new(),
             workspaces: HashMap::new(),
             active: HashMap::new(),
+            panel_window_ids: HashMap::new(),
             runtime_by_panel: HashMap::new(),
             pending: HashMap::new(),
             parking_in_flight: HashMap::new(),
@@ -724,6 +749,11 @@ impl State {
             .output
             .clone()
             .context("the target workspace has no output")?;
+
+        // Keep one stable window identity for the sidebar. Applications such
+        // as Obsidian may create settings or pop-out windows with the same
+        // app_id, and those must remain ordinary application windows.
+        self.panel_window_ids.insert(name.into(), window_id);
 
         let (expanded, docked, dock_width) = {
             let runtime = self
@@ -1259,6 +1289,7 @@ impl State {
         }
         self.pending.remove(panel);
         self.parking_in_flight.remove(&window.id);
+        self.panel_window_ids.remove(panel);
         self.runtime_by_panel.remove(panel);
 
         if terminate_on_close {
@@ -1487,6 +1518,8 @@ impl State {
         }
         self.pending.clear();
         self.config = new_config;
+        self.panel_window_ids
+            .retain(|name, _| self.config.panels.contains_key(name));
         self.runtime_by_panel
             .retain(|name, _| self.config.panels.contains_key(name));
         Ok(format!(
@@ -1630,12 +1663,23 @@ impl State {
     }
 
     fn find_panel_window(&self, panel: &str) -> Option<&Window> {
+        if let Some(window) = self
+            .panel_window_ids
+            .get(panel)
+            .and_then(|window_id| self.windows.get(window_id))
+            .filter(|window| self.config.panel_matches(panel, window.app_id.as_deref()))
+        {
+            return Some(window);
+        }
+
         self.windows
             .values()
             .filter(|window| self.config.panel_matches(panel, window.app_id.as_deref()))
             .max_by_key(|window| {
                 let timestamp = window.focus_timestamp;
                 (
+                    !window.is_floating,
+                    window.layout.tile_size.1.round() as i64,
                     window.is_focused,
                     timestamp.map_or(0, |value| value.secs),
                     timestamp.map_or(0, |value| value.nanos),
@@ -1654,7 +1698,7 @@ impl State {
             .filter(|window| {
                 window.workspace_id == Some(workspace_id)
                     && !window.is_floating
-                    && !self.is_configured_panel_window(window)
+                    && !self.is_managed_panel_window(window)
             })
             .max_by_key(|window| {
                 (
@@ -1667,11 +1711,8 @@ impl State {
             .filter(|height| *height > 0)
     }
 
-    fn is_configured_panel_window(&self, window: &Window) -> bool {
-        self.config
-            .panels
-            .keys()
-            .any(|panel| self.config.panel_matches(panel, window.app_id.as_deref()))
+    fn is_managed_panel_window(&self, window: &Window) -> bool {
+        self.managed_panel_name_for_window(window).is_some()
     }
 
     fn panel_name_for_window(&self, window: &Window) -> Option<&str> {
@@ -1682,11 +1723,32 @@ impl State {
         })
     }
 
+    fn managed_panel_name_for_window(&self, window: &Window) -> Option<&str> {
+        let name = self.panel_name_for_window(window)?;
+        (self.panel_window_id(name) == Some(window.id)).then_some(name)
+    }
+
+    fn panel_window_id(&self, name: &str) -> Option<u64> {
+        self.panel_window_ids.get(name).copied().or_else(|| {
+            self.active
+                .values()
+                .find(|active| active.name == name)
+                .map(|active| active.window_id)
+        })
+    }
+
+    fn should_present_as_auxiliary(&self, name: &str, window_id: u64) -> bool {
+        self.panel_window_id(name)
+            .map_or(!self.pending.contains_key(name), |panel_window_id| {
+                panel_window_id != window_id
+            })
+    }
+
     fn is_regular_tiled_window_on(&self, window_id: u64, workspace_id: u64) -> bool {
         self.windows.get(&window_id).is_some_and(|window| {
             window.workspace_id == Some(workspace_id)
                 && !window.is_floating
-                && !self.is_configured_panel_window(window)
+                && !self.is_managed_panel_window(window)
         })
     }
 
@@ -1706,7 +1768,7 @@ impl State {
                 Some(window.id) != except_window_id
                     && window.workspace_id == Some(workspace_id)
                     && !window.is_floating
-                    && !self.is_configured_panel_window(window)
+                    && !self.is_managed_panel_window(window)
             })
             .max_by_key(|window| {
                 let timestamp = window.focus_timestamp;
@@ -1739,7 +1801,7 @@ impl State {
         for window in self.windows.values().filter(|window| {
             window.workspace_id == Some(workspace_id)
                 && !window.is_floating
-                && !self.is_configured_panel_window(window)
+                && !self.is_managed_panel_window(window)
         }) {
             let Some((column_idx, _)) = window.layout.pos_in_scrolling_layout else {
                 continue;
@@ -1935,8 +1997,8 @@ impl State {
         let Some(first) = windows.next() else {
             return false;
         };
-        self.is_configured_panel_window(first)
-            && windows.all(|window| self.is_configured_panel_window(window))
+        self.is_managed_panel_window(first)
+            && windows.all(|window| self.is_managed_panel_window(window))
     }
 
     fn parking_target_workspace_id(&self, source_workspace_id: Option<u64>) -> Option<u64> {
@@ -1985,7 +2047,7 @@ impl State {
             .windows
             .values()
             .filter_map(|window| {
-                let name = self.panel_name_for_window(window)?;
+                let name = self.managed_panel_name_for_window(window)?;
                 let is_active = self
                     .active
                     .values()
@@ -2046,6 +2108,24 @@ impl State {
         Ok(())
     }
 
+    async fn present_auxiliary_panel_window(&self, name: &str, window_id: u64) -> Result<()> {
+        let mut niri = NiriClient::connect().await?;
+        for action in auxiliary_window_actions(window_id) {
+            niri.action(action).await?;
+        }
+        sleep(AUXILIARY_SETTLE_DELAY).await;
+        niri.action(Action::CenterWindow {
+            id: Some(window_id),
+        })
+        .await?;
+        tracing::info!(
+            panel = name,
+            window_id,
+            "auxiliary application window opened floating and centered"
+        );
+        Ok(())
+    }
+
     async fn deflect_hidden_panel_focus(&self, focused_id: Option<u64>) -> Result<bool> {
         let Some(focused_id) = focused_id else {
             return Ok(false);
@@ -2054,7 +2134,7 @@ impl State {
             return Ok(false);
         };
         if window.is_floating
-            || !self.is_configured_panel_window(window)
+            || !self.is_managed_panel_window(window)
             || self
                 .active
                 .values()
@@ -2133,8 +2213,16 @@ impl State {
         }
         let output_name = self.focused_output_name(focused_id)?;
         let active = self.active.get(&output_name)?;
+        let focus_belongs_to_panel =
+            focused_id
+                .and_then(|id| self.windows.get(&id))
+                .is_some_and(|window| {
+                    self.config
+                        .panel_matches(&active.name, window.app_id.as_deref())
+                });
         (active.phase == VisibilityPhase::Visible
             && focused_id != Some(active.window_id)
+            && !focus_belongs_to_panel
             && !self.panel_is_fixed(&active.name))
         .then_some(output_name)
     }
@@ -2323,9 +2411,16 @@ impl State {
         let closed_panel = closed_window.and_then(|id| {
             self.windows
                 .get(&id)
-                .and_then(|window| self.panel_name_for_window(window))
+                .and_then(|window| self.managed_panel_name_for_window(window))
                 .map(str::to_owned)
         });
+        let opened_panel_window = match &event {
+            Event::WindowOpenedOrChanged { window } if !self.windows.contains_key(&window.id) => {
+                self.panel_name_for_window(window)
+                    .map(|name| (name.to_owned(), window.id))
+            }
+            _ => None,
+        };
         let geometry_changed_windows = match &event {
             Event::WindowOpenedOrChanged { window } => vec![window.id],
             Event::WindowLayoutsChanged { changes } => changes
@@ -2341,7 +2436,22 @@ impl State {
         };
 
         self.apply_niri_event(event);
+        let known_windows = &self.windows;
+        self.panel_window_ids
+            .retain(|_, window_id| known_windows.contains_key(window_id));
         self.mark_placed_panels_visible();
+
+        if let Some((name, window_id)) = opened_panel_window
+            && self.should_present_as_auxiliary(&name, window_id)
+            && let Err(error) = self.present_auxiliary_panel_window(&name, window_id).await
+        {
+            tracing::warn!(
+                panel = name,
+                window_id,
+                %error,
+                "failed to present an auxiliary application window"
+            );
+        }
 
         let focused_panel_id = self
             .windows
@@ -2351,6 +2461,7 @@ impl State {
         self.mark_focused_panel_visible(focused_panel_id);
 
         if let Some(panel) = closed_panel {
+            self.panel_window_ids.remove(&panel);
             self.runtime_by_panel.remove(&panel);
         }
 
@@ -3266,6 +3377,60 @@ mod tests {
     }
 
     #[test]
+    fn auxiliary_windows_are_floated_centered_and_focused() {
+        let actions = auxiliary_window_actions(42);
+        assert!(matches!(
+            actions[0],
+            Action::MoveWindowToFloating { id: Some(42) }
+        ));
+        assert!(matches!(
+            actions[1],
+            Action::SetWindowWidth {
+                id: Some(42),
+                change: SizeChange::SetProportion(value),
+            } if value == 60.0
+        ));
+        assert!(matches!(
+            actions[2],
+            Action::SetWindowHeight {
+                id: Some(42),
+                change: SizeChange::SetProportion(value),
+            } if value == 70.0
+        ));
+        assert!(matches!(actions[3], Action::CenterWindow { id: Some(42) }));
+        assert!(matches!(actions[4], Action::FocusWindow { id: 42 }));
+    }
+
+    #[test]
+    fn registered_panel_window_wins_over_a_focused_auxiliary_window() {
+        let mut state = test_state();
+        let mut main = window(42, Some("obsidian"), 7);
+        main.is_floating = true;
+        main.layout.tile_size.1 = 1000.0;
+        state.windows.insert(42, main);
+        let mut settings = window(50, Some("obsidian"), 7);
+        settings.is_focused = true;
+        settings.is_floating = true;
+        settings.layout.tile_size.1 = 700.0;
+        state.windows.insert(50, settings);
+
+        assert_eq!(
+            state.find_panel_window("obsidian").map(|window| window.id),
+            Some(42)
+        );
+
+        state.panel_window_ids.insert("obsidian".into(), 42);
+
+        assert_eq!(
+            state.find_panel_window("obsidian").map(|window| window.id),
+            Some(42)
+        );
+        assert!(state.is_managed_panel_window(&state.windows[&42]));
+        assert!(!state.is_managed_panel_window(&state.windows[&50]));
+        assert!(state.should_present_as_auxiliary("obsidian", 50));
+    }
+
+    #[test]
     fn closing_animation_runs_on_an_active_but_unfocused_output() {
         let mut state = test_state();
         state
@@ -3401,6 +3566,7 @@ mod tests {
 
         state.windows.insert(11, window(11, Some("browser"), 7));
         state.windows.insert(42, window(42, Some("ticktick"), 7));
+        state.panel_window_ids.insert("ticktick".into(), 42);
         let mut floating = window(50, Some("dialog"), 7);
         floating.is_floating = true;
         state.windows.insert(50, floating);
@@ -3495,6 +3661,7 @@ mod tests {
         hidden_panel.layout.pos_in_scrolling_layout = Some((2, 1));
         hidden_panel.layout.tile_size.0 = 500.0;
         state.windows.insert(42, hidden_panel);
+        state.panel_window_ids.insert("ticktick".into(), 42);
 
         let mut separate = window(12, Some("terminal"), 7);
         separate.layout.pos_in_scrolling_layout = Some((3, 1));
@@ -3534,6 +3701,7 @@ mod tests {
         state.workspaces.insert(7, workspace(7, 1, None, true));
         state.windows.insert(11, window(11, Some("browser"), 7));
         state.windows.insert(42, window(42, Some("ticktick"), 10));
+        state.panel_window_ids.insert("ticktick".into(), 42);
 
         assert_eq!(state.parking_target_workspace_id(Some(10)), Some(7));
         assert_eq!(state.parking_target_workspace_id(Some(7)), Some(7));
@@ -3604,6 +3772,9 @@ mod tests {
         state.windows.insert(42, window(42, Some("ticktick"), 7));
         state.windows.insert(50, window(50, Some("obsidian"), 20));
         state.windows.insert(51, window(51, Some("browser"), 20));
+        let mut auxiliary = window(52, Some("obsidian"), 20);
+        auxiliary.is_floating = true;
+        state.windows.insert(52, auxiliary);
         state.active.insert(
             "DP-1".into(),
             ActivePanel {
@@ -3642,6 +3813,7 @@ mod tests {
             Some("DP-1".into())
         );
         assert_eq!(state.output_to_close_after_focus_change(Some(50)), None);
+        assert_eq!(state.output_to_close_after_focus_change(Some(52)), None);
         assert_eq!(
             state.output_to_close_after_focus_change(Some(51)),
             Some("HDMI-A-1".into())
