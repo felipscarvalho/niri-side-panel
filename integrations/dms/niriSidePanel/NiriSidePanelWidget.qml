@@ -12,6 +12,10 @@ PluginComponent {
     property bool activeFixed: false
     property bool activeDocked: false
     property bool activeExpanded: false
+    property real activeDockWidth: 0.30
+    property real activeDockMinWidth: 0.30
+    property int dockWidthDraft: 30
+    property bool dockWidthDragging: false
     property var runningPanels: ({})
     property bool daemonOnline: false
     property bool busy: false
@@ -72,6 +76,10 @@ PluginComponent {
                 activeFixed = false;
                 activeDocked = false;
                 activeExpanded = false;
+                activeDockWidth = 0.30;
+                activeDockMinWidth = 0.30;
+                dockWidthDraft = 30;
+                dockWidthDragging = false;
                 runningPanels = ({});
                 return;
             }
@@ -81,6 +89,8 @@ PluginComponent {
                 let nextActiveFixed = false;
                 let nextActiveDocked = false;
                 let nextActiveExpanded = false;
+                let nextActiveDockWidth = 0.30;
+                let nextActiveDockMinWidth = 0.30;
                 const nextRunningPanels = {};
                 for (const panel of reply.data?.panels || []) {
                     nextRunningPanels[panel.name] = panel.running === true;
@@ -88,12 +98,18 @@ PluginComponent {
                         nextActiveFixed = panel.fixed === true;
                         nextActiveDocked = panel.docked === true;
                         nextActiveExpanded = panel.expanded === true;
+                        nextActiveDockWidth = panel.current_width ?? panel.dock_width ?? 0.30;
+                        nextActiveDockMinWidth = panel.dock_min_width ?? 0.30;
                     }
                 }
                 activePanel = nextActivePanel;
                 activeFixed = nextActiveFixed;
                 activeDocked = nextActiveDocked;
                 activeExpanded = nextActiveExpanded;
+                activeDockWidth = nextActiveDockWidth;
+                activeDockMinWidth = nextActiveDockMinWidth;
+                if (!dockWidthDragging)
+                    dockWidthDraft = Math.round(nextActiveDockWidth * 100);
                 runningPanels = nextRunningPanels;
                 errorText = "";
             } catch (error) {
@@ -102,6 +118,10 @@ PluginComponent {
                 activeFixed = false;
                 activeDocked = false;
                 activeExpanded = false;
+                activeDockWidth = 0.30;
+                activeDockMinWidth = 0.30;
+                dockWidthDraft = 30;
+                dockWidthDragging = false;
                 runningPanels = ({});
             }
         }, 3000);
@@ -142,6 +162,21 @@ PluginComponent {
             busy = false;
             if (exitCode !== 0) {
                 errorText = stdout.trim() || "Could not update " + activePanel;
+                ToastService.showError(errorText);
+            }
+            refreshStatus();
+        }, 5000);
+    }
+
+    function changeDockWidth(percent) {
+        if (activePanel === "" || !activeDocked)
+            return;
+        busy = true;
+        errorText = "";
+        run(["--json", "dock-width", activePanel, String(percent / 100)], (stdout, exitCode) => {
+            busy = false;
+            if (exitCode !== 0) {
+                errorText = stdout.trim() || "Could not resize " + activePanel;
                 ToastService.showError(errorText);
             }
             refreshStatus();
@@ -377,6 +412,7 @@ PluginComponent {
 
                         RuntimeActionButton {
                             width: (parent.width - parent.spacing) / 2
+                            visible: !root.activeDocked
                             label: root.activeFixed ? "Pinned" : "Pin"
                             iconName: root.activeFixed ? "keep_off" : "push_pin"
                             selected: root.activeFixed
@@ -384,8 +420,10 @@ PluginComponent {
                         }
 
                         RuntimeActionButton {
-                            width: (parent.width - parent.spacing) / 2
-                            label: root.activeDocked ? "Docked" : "Dock 30%"
+                            width: root.activeDocked
+                                ? parent.width
+                                : (parent.width - parent.spacing) / 2
+                            label: "Docked"
                             iconName: root.activeDocked ? "view_sidebar" : "dock_to_right"
                             selected: root.activeDocked
                             onTriggered: root.changeRuntimeState("dock")
@@ -394,11 +432,70 @@ PluginComponent {
 
                     RuntimeActionButton {
                         width: parent.width
+                        visible: !root.activeDocked
                         label: root.activeExpanded ? "Restore" : "Expand to 95%"
                         iconName: root.activeExpanded ? "close_fullscreen" : "open_in_full"
                         selected: root.activeExpanded
                         enabled: !root.activeDocked
                         onTriggered: root.changeRuntimeState("expand")
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: visible ? 44 : 0
+                        visible: root.activeDocked
+                        radius: Theme.cornerRadius
+                        color: Theme.surfaceContainerHigh
+                        border.width: 1
+                        border.color: Theme.outlineLight
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.spacingM
+                            anchors.rightMargin: Theme.spacingM
+                            spacing: Theme.spacingS
+
+                            StyledText {
+                                width: 72
+                                text: "Width"
+                                font.pixelSize: Theme.fontSizeSmall
+                                font.weight: Font.Bold
+                                color: Theme.surfaceText
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            DankSlider {
+                                id: dockWidthSlider
+                                width: parent.width - 72 - dockWidthValue.width - parent.spacing * 2
+                                height: parent.height
+                                minimum: Math.min(50, Math.max(30, Math.ceil(root.activeDockMinWidth * 100)))
+                                maximum: 50
+                                value: Math.max(minimum, Math.min(maximum, root.dockWidthDraft))
+                                showValue: false
+                                wheelEnabled: false
+                                enabled: !root.busy
+                                onIsDraggingChanged: root.dockWidthDragging = isDragging
+                                onSliderValueChanged: newValue => root.dockWidthDraft = newValue
+                                onSliderDragFinished: root.changeDockWidth(root.dockWidthDraft)
+
+                                Binding on value {
+                                    value: Math.max(dockWidthSlider.minimum,
+                                        Math.min(dockWidthSlider.maximum,
+                                            root.dockWidthDraft))
+                                    when: !dockWidthSlider.isDragging
+                                }
+                            }
+
+                            StyledText {
+                                id: dockWidthValue
+                                width: 34
+                                text: dockWidthSlider.value + "%"
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.primary
+                                horizontalAlignment: Text.AlignRight
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                        }
                     }
                 }
 

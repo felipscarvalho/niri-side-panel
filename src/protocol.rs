@@ -65,6 +65,10 @@ pub enum ControlCommand {
         output: Option<String>,
         change: StateChange,
     },
+    DockWidth {
+        panel: String,
+        width: f64,
+    },
     Expand {
         panel: Option<String>,
         output: Option<String>,

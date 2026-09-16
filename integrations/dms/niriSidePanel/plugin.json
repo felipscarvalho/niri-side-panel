@@ -1,7 +1,7 @@
 {
   "id": "niriSidePanel",
   "name": "Niri Side Panels",
-  "description": "Open applications as floating side panels with an optional 30% dock",
+  "description": "Open applications as floating side panels with an adaptive dock",
   "version": "1.2.1",
   "author": "niri-side-panel",
   "type": "widget",

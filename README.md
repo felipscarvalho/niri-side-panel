@@ -14,11 +14,13 @@ Os estados fixado e expandido pertencem à aplicação, não ao output. Eles
 acompanham sua janela quando ela é movida para outra tela, sobrevivem enquanto a
 aplicação permanece aberta e não são gravados na configuração.
 
-O modo dock mantém a aplicação floating, fixa em 30% à direita, e distribui os
-70% restantes proporcionalmente entre as colunas tiled que já estavam visíveis.
-Ele acompanha o workspace ativo do output em que foi habilitado, restaurando as
-larguras do workspace anterior antes de sair. Trocar o foco para outro output não
-move o dock entre telas.
+O modo dock mantém a aplicação floating à direita com 30% como largura mínima.
+Se a aplicação exigir mais espaço, o daemon usa a largura efetiva informada pelo
+niri e distribui o restante proporcionalmente entre as colunas tiled que já
+estavam visíveis. A largura pode ser ajustada até 50% pelo menu do DMS. Ele
+acompanha o workspace ativo do output em que foi habilitado, restaurando as
+larguras do workspace anterior antes de sair. Trocar o foco para outro output
+não move o dock entre telas.
 
 ## Como funciona
 
@@ -33,11 +35,11 @@ projeto é um daemon externo que usa diretamente o socket IPC JSON do niri:
 6. ao fechar, transforma o painel na última coluna tiled à direita e restaura
    imediatamente o foco anterior, sem deixar a viewport no painel.
 
-Quando o modo dock está habilitado, o passo 5 mantém o painel floating em 30% e
-redimensiona o conjunto tiled visível para ocupar os outros 70%. Duas janelas
-lado a lado preservam sua proporção dentro desse espaço. Ao trocar de workspace,
-o daemon restaura todas as larguras anteriores, move o painel com `focus=false`
-e aplica o mesmo arranjo ao novo workspace.
+Quando o modo dock está habilitado, o passo 5 mantém o painel floating com pelo
+menos 30% e redimensiona o conjunto tiled visível para ocupar o espaço restante.
+Duas janelas lado a lado preservam sua proporção dentro desse espaço. Ao trocar
+de workspace, o daemon restaura todas as larguras anteriores, move o painel com
+`focus=false` e aplica o mesmo arranjo ao novo workspace.
 
 O daemon não encerra as aplicações ao esconder seus painéis. Elas continuam
 abertas no último workspace em que foram usadas, então as próximas aberturas são
@@ -151,8 +153,9 @@ Cada instância do widget usa o nome da sua própria tela e controla somente o
 painel daquele output. Quando uma aplicação está aberta, o botão de energia ao
 lado do item solicita que o niri feche sua janela sem precisar focá-la primeiro.
 Quando há um painel ativo, ações no topo do popout permitem fixar a aplicação,
-acoplá-la como painel floating de 30% ou expandir sua largura temporariamente
-para 95% da área útil.
+acoplá-la como painel floating adaptativo ou expandir sua largura temporariamente
+para 95% da área útil. Enquanto estiver acoplado, um slider ajusta sua largura
+do mínimo aceito pela aplicação (nunca menos de 30%) até 50%.
 
 As configurações do plugin no DMS controlam:
 
@@ -179,6 +182,7 @@ niri-side-panel hide
 niri-side-panel close obsidian
 niri-side-panel pin obsidian toggle
 niri-side-panel dock obsidian toggle
+niri-side-panel dock-width obsidian 0.40
 niri-side-panel expand obsidian toggle
 niri-side-panel pin-active toggle
 niri-side-panel dock-active toggle
@@ -201,15 +205,18 @@ niri-side-panel --output HDMI-A-1 --json status
 
 O status JSON mantém `active` para o output selecionado e também expõe
 `active_by_output` com todos os painéis visíveis. Cada item de `panels` inclui
-`fixed`, `docked`, `expanded`, `normal_width` e `current_width`; esses valores
-pertencem à aplicação.
+`fixed`, `docked`, `expanded`, `normal_width`, `dock_width`, `dock_min_width` e
+`current_width`; esses valores pertencem à aplicação.
 
 `pin`, `dock` e `expand` aceitam `toggle`, `on` ou `off`. As variantes
 `pin-active`, `dock-active` e `expand-active` resolvem a aplicação associada ao
 output selecionado, mas alteram o estado global daquela aplicação. `pin` mantém
-o painel floating no workspace original. `dock` fixa o painel floating em 30% à
-direita e o leva ao workspace ativo daquele output. Expandir não usa fullscreen
-e fica indisponível enquanto o dock estiver ligado.
+o painel floating no workspace original. `dock` fixa o painel floating à direita
+com largura mínima de 30%, respeita uma largura mínima maior imposta pelo app e o
+leva ao workspace ativo daquele output. Expandir não usa fullscreen e fica
+indisponível enquanto o dock estiver ligado. `dock-width` ajusta a largura entre
+30% e 50%; quando o app exige mais que o valor solicitado, prevalece o mínimo
+aprendido pelo daemon.
 
 Também é possível sobrescrever propriedades por chamada:
 
@@ -338,7 +345,8 @@ fechar apenas sua janela mantém o processo ativo na bandeja.
   Uma mesma janela não pode existir simultaneamente em duas telas; chamar o
   mesmo painel em outro output move-o para a nova tela.
 - O dock restaura em pixels as larguras de todas as colunas que redimensionou.
-  Mudanças manuais feitas enquanto elas dividem os 70% são substituídas pelas
-  larguras originais ao trocar de workspace ou desligar o dock.
+  Mudanças manuais feitas enquanto elas dividem o espaço restante são
+  substituídas pelas larguras originais ao trocar de workspace ou desligar o
+  dock.
 - Uma atualização futura do protocolo IPC do niri pode exigir atualizar a
   versão fixada da crate `niri-ipc`.

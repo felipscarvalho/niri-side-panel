@@ -91,7 +91,7 @@ enum Command {
         #[arg(value_enum, default_value_t = StateChange::Toggle)]
         change: StateChange,
     },
-    /// Dock or undock an application panel as a fixed 30% floating right pane.
+    /// Dock or undock an application panel as an adaptive floating right pane.
     Dock {
         panel: String,
         #[arg(value_enum, default_value_t = StateChange::Toggle)]
@@ -102,6 +102,8 @@ enum Command {
         #[arg(value_enum, default_value_t = StateChange::Toggle)]
         change: StateChange,
     },
+    /// Set the preferred dock width between 0.30 and 0.50.
+    DockWidth { panel: String, width: f64 },
     /// Expand an application panel to 95%, or restore its normal width.
     Expand {
         panel: String,
@@ -227,6 +229,7 @@ async fn run() -> Result<()> {
                     output,
                     change,
                 },
+                Command::DockWidth { panel, width } => ControlCommand::DockWidth { panel, width },
                 Command::Expand { panel, change } => ControlCommand::Expand {
                     panel: Some(panel),
                     output: None,
