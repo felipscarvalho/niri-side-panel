@@ -189,6 +189,7 @@ niri-side-panel close obsidian
 niri-side-panel pin obsidian toggle
 niri-side-panel dock obsidian toggle
 niri-side-panel dock-width obsidian 0.40
+niri-side-panel maximize-column
 niri-side-panel expand obsidian toggle
 niri-side-panel pin-active toggle
 niri-side-panel dock-active toggle
@@ -223,6 +224,11 @@ leva ao workspace ativo daquele output. Expandir não usa fullscreen e fica
 indisponível enquanto o dock estiver ligado. `dock-width` ajusta a largura entre
 30% e 50%; quando o app exige mais que o valor solicitado, prevalece o mínimo
 aprendido pelo daemon.
+
+O atalho `Mod+F` usa `maximize-column`. Sem um painel dockado, o comando delega
+ao `maximize-column` nativo do niri. Com o dock ativo, ele alterna diretamente
+entre o layout dividido e uma única coluna usando todo o espaço restante, sem
+expandir por um instante por baixo do painel.
 
 Também é possível sobrescrever propriedades por chamada:
 

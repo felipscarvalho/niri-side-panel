@@ -204,6 +204,39 @@ fn restore_dock_actions(placement: &DockPlacement) -> Vec<Action> {
         .collect()
 }
 
+fn maximized_dock_placement(
+    placement: &DockPlacement,
+    window_id: u64,
+    column_idx: usize,
+    current_width: i32,
+) -> DockPlacement {
+    let original_width = placement
+        .windows
+        .iter()
+        .find(|window| window.window_id == window_id || window.column_idx == column_idx)
+        .map_or(current_width, |window| window.original_width);
+    DockPlacement {
+        windows: vec![DockWindowPlacement {
+            window_id,
+            column_idx,
+            original_width,
+        }],
+        ..placement.clone()
+    }
+}
+
+fn detached_maximized_window_restore_action(restore: &DockMaximizeRestore) -> Option<Action> {
+    (!restore
+        .placement
+        .windows
+        .iter()
+        .any(|window| window.column_idx == restore.column_idx))
+    .then_some(Action::SetWindowWidth {
+        id: Some(restore.window_id),
+        change: SizeChange::SetFixed(restore.previous_width),
+    })
+}
+
 #[derive(Clone, Copy)]
 struct ParkFocus {
     target_id: Option<u64>,
@@ -379,6 +412,15 @@ struct DockPlacement {
     windows: Vec<DockWindowPlacement>,
 }
 
+#[derive(Debug, Clone)]
+struct DockMaximizeRestore {
+    placement: DockPlacement,
+    host_window_id: Option<u64>,
+    window_id: u64,
+    column_idx: usize,
+    previous_width: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DockWindowPlacement {
     window_id: u64,
@@ -475,6 +517,7 @@ struct State {
     workspaces: HashMap<u64, Workspace>,
     active: HashMap<String, ActivePanel>,
     panel_window_ids: HashMap<String, u64>,
+    dock_maximize_restore: HashMap<String, DockMaximizeRestore>,
     runtime_by_panel: HashMap<String, PanelRuntimeState>,
     pending: HashMap<String, PendingPanel>,
     parking_in_flight: HashMap<u64, Instant>,
@@ -490,6 +533,7 @@ impl State {
             workspaces: HashMap::new(),
             active: HashMap::new(),
             panel_window_ids: HashMap::new(),
+            dock_maximize_restore: HashMap::new(),
             runtime_by_panel: HashMap::new(),
             pending: HashMap::new(),
             parking_in_flight: HashMap::new(),
@@ -566,6 +610,7 @@ impl State {
                 self.change_expansion(panel.as_deref(), output.as_deref(), change)
                     .await
             }
+            ControlCommand::MaximizeColumn => self.maximize_column().await,
             ControlCommand::Status { output } => return self.status(output.as_deref()),
             ControlCommand::Reload => self.reload().await,
         };
@@ -1001,19 +1046,30 @@ impl State {
             .runtime_by_panel
             .get(&active.name)
             .map_or(DOCKED_WIDTH, PanelRuntimeState::effective_dock_width);
+        let maximize_restore = self.dock_maximize_restore.get(output_name).cloned();
+        let previous_dock = maximize_restore
+            .as_ref()
+            .map(|restore| &restore.placement)
+            .or(active.dock.as_ref());
         let (host_window_id, placement) = self.dock_placement(
             workspace_id,
             preferred_host_id,
             output_width,
             active.margin,
             dock_width,
-            active.dock.as_ref(),
+            previous_dock,
         );
         let mut actions = Vec::new();
-        if active.dock.as_ref() != Some(&placement)
-            && let Some(old_dock) = active.dock.as_ref()
+        if previous_dock != Some(&placement)
+            && let Some(old_dock) = previous_dock
         {
             actions.extend(restore_dock_actions(old_dock));
+        }
+        if let Some(action) = maximize_restore
+            .as_ref()
+            .and_then(detached_maximized_window_restore_action)
+        {
+            actions.push(action);
         }
         actions.extend(dock_actions(
             active.window_id,
@@ -1040,6 +1096,7 @@ impl State {
             }
             active.dock = Some(placement);
         }
+        self.dock_maximize_restore.remove(output_name);
         self.settle_active_dock_width(&mut niri, active.window_id)
             .await?;
         tracing::debug!(
@@ -1085,16 +1142,25 @@ impl State {
                 .dock
                 .clone()
                 .context("the dock layout is not ready")?;
+            let mut maximize_restore = self.dock_maximize_restore.get(&output_name).cloned();
             let mut niri = NiriClient::connect().await?;
             let output_width = Self::output_logical_width(&mut niri, &output_name).await?;
             placement.panel_width = effective_width;
             placement.content_width =
                 dock_content_width(output_width, effective_width, active.margin);
+            if let Some(restore) = maximize_restore.as_mut() {
+                restore.placement.panel_width = placement.panel_width;
+                restore.placement.content_width = placement.content_width;
+            }
             for action in dock_width_actions(active.window_id, active.margin, &placement) {
                 niri.action(action).await?;
             }
             if let Some(current) = self.active.get_mut(&output_name) {
                 current.dock = Some(placement);
+            }
+            if let Some(restore) = maximize_restore {
+                self.dock_maximize_restore
+                    .insert(output_name.clone(), restore);
             }
             self.settle_active_dock_width(&mut niri, active.window_id)
                 .await?;
@@ -1105,6 +1171,103 @@ impl State {
             "panel {panel} dock width set to {:.0}%",
             effective_width * 100.0
         ))
+    }
+
+    async fn maximize_column_natively(niri: &mut NiriClient) -> Result<String> {
+        niri.action(Action::MaximizeColumn {}).await?;
+        Ok("focused column maximize toggled".into())
+    }
+
+    async fn maximize_column(&mut self) -> Result<String> {
+        self.ensure_ready()?;
+        let mut niri = NiriClient::connect().await?;
+        self.refresh_windows(&mut niri).await?;
+
+        let Some(focused) = self
+            .windows
+            .values()
+            .find(|window| window.is_focused)
+            .cloned()
+        else {
+            return Self::maximize_column_natively(&mut niri).await;
+        };
+        let Some(workspace_id) = focused.workspace_id else {
+            return Self::maximize_column_natively(&mut niri).await;
+        };
+        let Some(output_name) = self
+            .workspaces
+            .get(&workspace_id)
+            .and_then(|workspace| workspace.output.clone())
+        else {
+            return Self::maximize_column_natively(&mut niri).await;
+        };
+        let Some(active) = self.active.get(&output_name).cloned() else {
+            return Self::maximize_column_natively(&mut niri).await;
+        };
+        if !self
+            .runtime_by_panel
+            .get(&active.name)
+            .is_some_and(|runtime| runtime.docked)
+            || !self.is_regular_tiled_window_on(focused.id, workspace_id)
+        {
+            return Self::maximize_column_natively(&mut niri).await;
+        }
+
+        if let Some(restore) = self.dock_maximize_restore.remove(&output_name) {
+            for action in resize_dock_content_actions(&restore.placement) {
+                niri.action(action).await?;
+            }
+            niri.action(Action::SetWindowWidth {
+                id: Some(restore.window_id),
+                change: SizeChange::SetFixed(restore.previous_width),
+            })
+            .await?;
+            if let Some(current) = self.active.get_mut(&output_name) {
+                current.dock = Some(restore.placement);
+                current.restore_window_id = restore.host_window_id;
+            }
+            tracing::info!(
+                output = output_name,
+                window_id = focused.id,
+                "dock-aware column maximize restored"
+            );
+            return Ok("focused column restored within the dock layout".into());
+        }
+
+        let dock = active.dock.context("the dock layout is not ready")?;
+        let (column_idx, _) = focused
+            .layout
+            .pos_in_scrolling_layout
+            .context("the focused window is not in a tiled column")?;
+        let maximized = maximized_dock_placement(
+            &dock,
+            focused.id,
+            column_idx,
+            focused.layout.tile_size.0.round() as i32,
+        );
+        for action in resize_dock_content_actions(&maximized) {
+            niri.action(action).await?;
+        }
+        self.dock_maximize_restore.insert(
+            output_name.clone(),
+            DockMaximizeRestore {
+                placement: dock,
+                host_window_id: active.restore_window_id,
+                window_id: focused.id,
+                column_idx,
+                previous_width: focused.layout.tile_size.0.round() as i32,
+            },
+        );
+        if let Some(current) = self.active.get_mut(&output_name) {
+            current.dock = Some(maximized);
+            current.restore_window_id = Some(focused.id);
+        }
+        tracing::info!(
+            output = output_name,
+            window_id = focused.id,
+            "column maximized within the dock content width"
+        );
+        Ok("focused column maximized beside the dock".into())
     }
 
     async fn undock_active_panel(&mut self, output_name: &str) -> Result<()> {
@@ -1125,8 +1288,20 @@ impl State {
         let mut niri = NiriClient::connect().await?;
         self.refresh_windows(&mut niri).await?;
         let mut actions = Vec::new();
-        if let Some(dock) = active.dock.as_ref() {
+        let dock_to_restore = self
+            .dock_maximize_restore
+            .get(output_name)
+            .map(|restore| &restore.placement)
+            .or(active.dock.as_ref());
+        if let Some(dock) = dock_to_restore {
             actions.extend(restore_dock_actions(dock));
+        }
+        if let Some(action) = self
+            .dock_maximize_restore
+            .get(output_name)
+            .and_then(detached_maximized_window_restore_action)
+        {
+            actions.push(action);
         }
         actions.extend(show_actions(
             &panel,
@@ -1143,6 +1318,7 @@ impl State {
             active.phase = VisibilityPhase::Opening;
             active.side = panel.side;
         }
+        self.dock_maximize_restore.remove(output_name);
         Ok(())
     }
 
@@ -1224,6 +1400,7 @@ impl State {
             self.active.insert(output_name.into(), active);
             return Err(error);
         }
+        self.dock_maximize_restore.remove(output_name);
 
         tracing::info!(
             panel = active.name,
@@ -1286,6 +1463,7 @@ impl State {
             .collect::<Vec<_>>();
         for output in outputs {
             self.active.remove(&output);
+            self.dock_maximize_restore.remove(&output);
         }
         self.pending.remove(panel);
         self.parking_in_flight.remove(&window.id);
@@ -1364,11 +1542,18 @@ impl State {
     }
 
     async fn restore_dock_host(&self, active: &ActivePanel) -> Result<()> {
-        let Some(dock) = active.dock.as_ref() else {
+        let maximize_restore = self.dock_maximize_restore.get(&active.output_name);
+        let Some(dock) = maximize_restore
+            .map(|restore| &restore.placement)
+            .or(active.dock.as_ref())
+        else {
             return Ok(());
         };
         let mut niri = NiriClient::connect().await?;
         for action in restore_dock_actions(dock) {
+            niri.action(action).await?;
+        }
+        if let Some(action) = maximize_restore.and_then(detached_maximized_window_restore_action) {
             niri.action(action).await?;
         }
         Ok(())
@@ -2327,6 +2512,14 @@ impl State {
             }
         }
 
+        if dock_changed
+            && let Some(updated_dock) = updated_dock.as_ref()
+            && let Some(restore) = self.dock_maximize_restore.get_mut(&active_output)
+        {
+            restore.placement.panel_width = updated_dock.panel_width;
+            restore.placement.content_width = updated_dock.content_width;
+        }
+
         if actions.is_empty() {
             if dock_changed
                 && let Some(updated_dock) = updated_dock
@@ -2474,6 +2667,7 @@ impl State {
                         "failed to restore dock host after panel disappeared"
                     );
                 }
+                self.dock_maximize_restore.remove(&output);
                 tracing::info!(
                     panel = active.name,
                     output,
@@ -3220,6 +3414,60 @@ mod tests {
                 id: Some(21),
                 change: SizeChange::SetProportion(value),
             } if (value - 34.8).abs() < 0.000_001
+        ));
+    }
+
+    #[test]
+    fn dock_aware_maximize_uses_all_content_and_preserves_restore_width() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            panel_width: 0.40,
+            content_width: 0.60,
+            windows: vec![
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 800,
+                },
+                DockWindowPlacement {
+                    window_id: 21,
+                    column_idx: 2,
+                    original_width: 1200,
+                },
+            ],
+        };
+
+        let maximized = maximized_dock_placement(&placement, 21, 2, 360);
+        assert_eq!(
+            maximized.windows,
+            vec![DockWindowPlacement {
+                window_id: 21,
+                column_idx: 2,
+                original_width: 1200,
+            }]
+        );
+        assert!(matches!(
+            resize_dock_content_actions(&maximized).as_slice(),
+            [Action::SetWindowWidth {
+                id: Some(21),
+                change: SizeChange::SetProportion(value),
+            }] if (*value - 60.0).abs() < 0.000_001
+        ));
+        assert_eq!(restore_dock_actions(&placement).len(), 2);
+
+        let detached = DockMaximizeRestore {
+            placement,
+            host_window_id: Some(11),
+            window_id: 31,
+            column_idx: 3,
+            previous_width: 954,
+        };
+        assert!(matches!(
+            detached_maximized_window_restore_action(&detached),
+            Some(Action::SetWindowWidth {
+                id: Some(31),
+                change: SizeChange::SetFixed(954),
+            })
         ));
     }
 

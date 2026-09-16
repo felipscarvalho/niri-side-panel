@@ -74,6 +74,7 @@ pub enum ControlCommand {
         output: Option<String>,
         change: StateChange,
     },
+    MaximizeColumn,
     Status {
         output: Option<String>,
     },

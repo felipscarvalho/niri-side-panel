@@ -21,6 +21,9 @@ window-rule {
 binds {
     // The installer enables the systemd user service. These commands use HOME
     // explicitly because graphical sessions may not include ~/.local/bin in PATH.
+    Mod+F {
+        spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" maximize-column"
+    }
     Mod+Ctrl+E {
         spawn "sh" "-lc" "exec \"$HOME/.local/bin/niri-side-panel\" toggle ticktick"
     }

@@ -115,6 +115,8 @@ enum Command {
         #[arg(value_enum, default_value_t = StateChange::Toggle)]
         change: StateChange,
     },
+    /// Maximize the focused column without covering an active dock.
+    MaximizeColumn,
     /// Show daemon and panel state.
     Status,
     /// Reload the daemon configuration.
@@ -240,6 +242,7 @@ async fn run() -> Result<()> {
                     output,
                     change,
                 },
+                Command::MaximizeColumn => ControlCommand::MaximizeColumn,
                 Command::Status => ControlCommand::Status { output },
                 Command::Reload => ControlCommand::Reload,
                 Command::Daemon | Command::ValidateConfig | Command::PrintExampleConfig => {
