@@ -45,7 +45,14 @@ Quando o modo dock está habilitado, o passo 5 mantém o painel floating com pel
 menos 30% e redimensiona o conjunto tiled visível para ocupar o espaço restante.
 Duas janelas lado a lado preservam sua proporção dentro desse espaço. Ao trocar
 de workspace, o daemon restaura todas as larguras anteriores, move o painel com
-`focus=false` e aplica o mesmo arranjo ao novo workspace.
+`focus=false`, preserva sua geometria pronta e aplica o mesmo arranjo ao novo
+workspace. Ao navegar
+horizontalmente, ele ancora novamente as colunas na borda esquerda da área
+livre para que nenhuma delas role para baixo do painel. Trocas de foco entre
+colunas que já cabem nessa área não reaplicam a geometria da dock. Na ativação,
+a borda é ancorada antes do redimensionamento, sem uma largura intermediária de
+100%. Eventos de foco acumulados são comparados com o estado atual do niri, para
+que trocas rápidas sejam consolidadas na última janela escolhida.
 
 O daemon não encerra as aplicações ao esconder seus painéis. Elas continuam
 abertas no último workspace em que foram usadas, então as próximas aberturas são

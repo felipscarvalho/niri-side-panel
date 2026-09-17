@@ -23,6 +23,7 @@ use crate::protocol::{self, ControlCommand, ControlReply, StateChange};
 
 const PARKING_GRACE: Duration = Duration::from_millis(800);
 const DOCK_SETTLE_DELAY: Duration = Duration::from_millis(200);
+const DOCK_VIEWPORT_REFLOW_GRACE: Duration = Duration::from_millis(800);
 const AUXILIARY_SETTLE_DELAY: Duration = Duration::from_millis(100);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPANDED_WIDTH: f64 = 0.95;
@@ -140,14 +141,41 @@ fn dock_actions(
         });
     }
 
-    actions.extend(resize_dock_content_actions(placement));
-    if let Some(id) = context.focus_window_id {
-        actions.push(Action::FocusWindow { id });
-    }
+    actions.extend(anchored_resize_dock_content_actions(
+        placement,
+        context.focus_window_id,
+    ));
     actions
 }
 
-fn dock_width_actions(window_id: u64, margin: u32, placement: &DockPlacement) -> Vec<Action> {
+fn dock_workspace_follow_actions(
+    window_id: u64,
+    source_workspace_id: Option<u64>,
+    target_workspace_id: u64,
+    placement: &DockPlacement,
+    focus_window_id: Option<u64>,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    if source_workspace_id != Some(target_workspace_id) {
+        actions.push(Action::MoveWindowToWorkspace {
+            window_id: Some(window_id),
+            reference: WorkspaceReferenceArg::Id(target_workspace_id),
+            focus: false,
+        });
+    }
+    actions.extend(anchored_resize_dock_content_actions(
+        placement,
+        focus_window_id,
+    ));
+    actions
+}
+
+fn dock_width_actions(
+    window_id: u64,
+    margin: u32,
+    placement: &DockPlacement,
+    restore_window_id: Option<u64>,
+) -> Vec<Action> {
     let mut actions = vec![
         Action::SetWindowWidth {
             id: Some(window_id),
@@ -166,7 +194,31 @@ fn dock_width_actions(window_id: u64, margin: u32, placement: &DockPlacement) ->
             y: PositionChange::AdjustFixed(0.0),
         });
     }
+    actions.extend(anchored_resize_dock_content_actions(
+        placement,
+        restore_window_id,
+    ));
+    actions
+}
+
+fn anchored_resize_dock_content_actions(
+    placement: &DockPlacement,
+    restore_window_id: Option<u64>,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let anchor_window_id = restore_window_id
+        .is_some()
+        .then(|| dock_viewport_anchor_id(placement))
+        .flatten();
+    if let Some(anchor_window_id) = anchor_window_id {
+        actions.push(Action::FocusWindow {
+            id: anchor_window_id,
+        });
+    }
     actions.extend(resize_dock_content_actions(placement));
+    if let Some(id) = restore_window_id.filter(|id| Some(*id) != anchor_window_id) {
+        actions.push(Action::FocusWindow { id });
+    }
     actions
 }
 
@@ -202,6 +254,33 @@ fn restore_dock_actions(placement: &DockPlacement) -> Vec<Action> {
             change: SizeChange::SetFixed(window.original_width),
         })
         .collect()
+}
+
+fn dock_viewport_anchor_id(placement: &DockPlacement) -> Option<u64> {
+    placement
+        .windows
+        .iter()
+        .min_by_key(|window| window.column_idx)
+        .map(|window| window.window_id)
+}
+
+fn dock_placement_contains_column(placement: &DockPlacement, column_idx: usize) -> bool {
+    placement
+        .windows
+        .iter()
+        .any(|window| window.column_idx == column_idx)
+}
+
+fn dock_viewport_restore_action(
+    anchor_window_id: u64,
+    restore_window_id: Option<u64>,
+    focused_window_id: Option<u64>,
+) -> Option<Action> {
+    (focused_window_id == Some(anchor_window_id))
+        .then_some(restore_window_id)
+        .flatten()
+        .filter(|id| *id != anchor_window_id)
+        .map(|id| Action::FocusWindow { id })
 }
 
 fn maximized_dock_placement(
@@ -421,6 +500,13 @@ struct DockMaximizeRestore {
     previous_width: i32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DockViewportReflow {
+    anchor_window_id: u64,
+    restore_window_id: Option<u64>,
+    started_at: Instant,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DockWindowPlacement {
     window_id: u64,
@@ -521,6 +607,7 @@ struct State {
     runtime_by_panel: HashMap<String, PanelRuntimeState>,
     pending: HashMap<String, PendingPanel>,
     parking_in_flight: HashMap<u64, Instant>,
+    dock_viewport_reflow: HashMap<String, DockViewportReflow>,
     niri_connected: bool,
 }
 
@@ -537,6 +624,7 @@ impl State {
             runtime_by_panel: HashMap::new(),
             pending: HashMap::new(),
             parking_in_flight: HashMap::new(),
+            dock_viewport_reflow: HashMap::new(),
             niri_connected: false,
         }
     }
@@ -989,15 +1077,15 @@ impl State {
                 .map(|(output, active)| (output.clone(), active.clone()))
         {
             if docked {
-                let panel_had_focus = self
-                    .windows
-                    .get(&active.window_id)
-                    .is_some_and(|window| window.is_focused);
+                let align_viewport = self
+                    .workspaces
+                    .get(&active.workspace_id)
+                    .is_some_and(|workspace| workspace.is_focused);
                 self.dock_active_panel(
                     &output_name,
                     active.workspace_id,
                     active.restore_window_id,
-                    panel_had_focus,
+                    align_viewport,
                 )
                 .await?;
             } else {
@@ -1027,7 +1115,7 @@ impl State {
         output_name: &str,
         workspace_id: u64,
         preferred_host_id: Option<u64>,
-        focus_host: bool,
+        align_viewport: bool,
     ) -> Result<()> {
         let active = self
             .active
@@ -1071,17 +1159,34 @@ impl State {
         {
             actions.push(action);
         }
-        actions.extend(dock_actions(
-            active.window_id,
-            DockActionContext {
-                source_workspace_id: panel_window.workspace_id,
-                target_workspace_id: workspace_id,
-                workspace_height: self.workspace_tiled_height(workspace_id),
-                margin: active.margin,
-                focus_window_id: focus_host.then_some(host_window_id).flatten(),
-            },
-            &placement,
-        ));
+        let preserve_panel_geometry = panel_window.workspace_id != Some(workspace_id)
+            && panel_window.is_floating
+            && active.dock.is_some()
+            && self
+                .runtime_by_panel
+                .get(&active.name)
+                .is_some_and(|runtime| runtime.docked);
+        if preserve_panel_geometry {
+            actions.extend(dock_workspace_follow_actions(
+                active.window_id,
+                panel_window.workspace_id,
+                workspace_id,
+                &placement,
+                align_viewport.then_some(host_window_id).flatten(),
+            ));
+        } else {
+            actions.extend(dock_actions(
+                active.window_id,
+                DockActionContext {
+                    source_workspace_id: panel_window.workspace_id,
+                    target_workspace_id: workspace_id,
+                    workspace_height: self.workspace_tiled_height(workspace_id),
+                    margin: active.margin,
+                    focus_window_id: align_viewport.then_some(host_window_id).flatten(),
+                },
+                &placement,
+            ));
+        }
 
         for action in actions {
             niri.action(action).await?;
@@ -1094,11 +1199,13 @@ impl State {
             if panel_window.workspace_id != Some(workspace_id) {
                 active.phase = VisibilityPhase::Opening;
             }
-            active.dock = Some(placement);
+            active.dock = Some(placement.clone());
         }
         self.dock_maximize_restore.remove(output_name);
-        self.settle_active_dock_width(&mut niri, active.window_id)
-            .await?;
+        if !preserve_panel_geometry {
+            self.settle_active_dock_width(&mut niri, active.window_id)
+                .await?;
+        }
         tracing::debug!(
             panel = active.name,
             output = output_name,
@@ -1106,6 +1213,119 @@ impl State {
             host_window_id,
             "docked panel synchronized with active workspace"
         );
+        Ok(())
+    }
+
+    async fn reflow_dock_content_for_host(
+        &mut self,
+        output_name: &str,
+        workspace_id: u64,
+        host_window_id: u64,
+    ) -> Result<()> {
+        let active = self
+            .active
+            .get(output_name)
+            .cloned()
+            .with_context(|| format!("no panel is associated with {output_name}"))?;
+        let mut niri = NiriClient::connect().await?;
+        self.refresh_windows(&mut niri).await?;
+        let output_width = Self::output_logical_width(&mut niri, output_name).await?;
+        let dock_width = self
+            .runtime_by_panel
+            .get(&active.name)
+            .map_or(DOCKED_WIDTH, PanelRuntimeState::effective_dock_width);
+        let maximize_restore = self.dock_maximize_restore.get(output_name).cloned();
+        let previous_dock = maximize_restore
+            .as_ref()
+            .map(|restore| &restore.placement)
+            .or(active.dock.as_ref());
+        let (_, placement) = self.dock_placement(
+            workspace_id,
+            Some(host_window_id),
+            output_width,
+            active.margin,
+            dock_width,
+            previous_dock,
+        );
+
+        let mut actions = Vec::new();
+        if previous_dock != Some(&placement)
+            && let Some(old_dock) = previous_dock
+        {
+            actions.extend(restore_dock_actions(old_dock));
+        }
+        if let Some(action) = maximize_restore
+            .as_ref()
+            .and_then(detached_maximized_window_restore_action)
+        {
+            actions.push(action);
+        }
+        actions.extend(resize_dock_content_actions(&placement));
+        for action in actions {
+            niri.action(action).await?;
+        }
+
+        if let Some(current) = self.active.get_mut(output_name) {
+            current.restore_window_id = Some(host_window_id);
+            current.dock = Some(placement.clone());
+        }
+        self.dock_maximize_restore.remove(output_name);
+        self.anchor_dock_viewport(&mut niri, output_name, &placement, Some(host_window_id))
+            .await?;
+        tracing::debug!(
+            panel = active.name,
+            output = output_name,
+            workspace_id,
+            host_window_id,
+            "docked content reflowed for focused column"
+        );
+        Ok(())
+    }
+
+    async fn sync_docked_host_focus(
+        &mut self,
+        output_name: &str,
+        workspace_id: u64,
+        event_window_id: u64,
+    ) -> Result<()> {
+        let live_window_id = Self::live_workspace_active_window_id(workspace_id).await?;
+        if let Some(workspace) = self.workspaces.get_mut(&workspace_id) {
+            workspace.active_window_id = live_window_id;
+        }
+        if live_window_id != Some(event_window_id) {
+            tracing::debug!(
+                output = output_name,
+                workspace_id,
+                event_window_id,
+                live_window_id,
+                "ignored stale dock focus event"
+            );
+            return Ok(());
+        }
+
+        let host_column_idx = self
+            .windows
+            .get(&event_window_id)
+            .and_then(|window| window.layout.pos_in_scrolling_layout)
+            .map(|(column_idx, _)| column_idx);
+        let host_is_already_managed = host_column_idx.is_some_and(|column_idx| {
+            self.active
+                .get(output_name)
+                .and_then(|active| active.dock.as_ref())
+                .is_some_and(|placement| dock_placement_contains_column(placement, column_idx))
+        });
+
+        if host_is_already_managed {
+            if let Some(active) = self.active.get_mut(output_name) {
+                active.restore_window_id = Some(event_window_id);
+            }
+            if let Some(restore) = self.dock_maximize_restore.get_mut(output_name) {
+                restore.host_window_id = Some(event_window_id);
+            }
+        } else {
+            self.reflow_dock_content_for_host(output_name, workspace_id, event_window_id)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1152,11 +1372,22 @@ impl State {
                 restore.placement.panel_width = placement.panel_width;
                 restore.placement.content_width = placement.content_width;
             }
-            for action in dock_width_actions(active.window_id, active.margin, &placement) {
+            let restore_window_id = self
+                .workspaces
+                .get(&active.workspace_id)
+                .is_some_and(|workspace| workspace.is_focused)
+                .then_some(active.restore_window_id)
+                .flatten();
+            for action in dock_width_actions(
+                active.window_id,
+                active.margin,
+                &placement,
+                restore_window_id,
+            ) {
                 niri.action(action).await?;
             }
             if let Some(current) = self.active.get_mut(&output_name) {
-                current.dock = Some(placement);
+                current.dock = Some(placement.clone());
             }
             if let Some(restore) = maximize_restore {
                 self.dock_maximize_restore
@@ -1176,6 +1407,73 @@ impl State {
     async fn maximize_column_natively(niri: &mut NiriClient) -> Result<String> {
         niri.action(Action::MaximizeColumn {}).await?;
         Ok("focused column maximize toggled".into())
+    }
+
+    async fn anchor_dock_viewport(
+        &mut self,
+        niri: &mut NiriClient,
+        output_name: &str,
+        placement: &DockPlacement,
+        restore_window_id: Option<u64>,
+    ) -> Result<()> {
+        let Some(anchor_window_id) = dock_viewport_anchor_id(placement) else {
+            return Ok(());
+        };
+
+        let reflow = DockViewportReflow {
+            anchor_window_id,
+            restore_window_id,
+            started_at: Instant::now(),
+        };
+        self.dock_viewport_reflow
+            .insert(output_name.to_owned(), reflow);
+        niri.action(Action::FocusWindow {
+            id: anchor_window_id,
+        })
+        .await?;
+        niri.action(Action::SetWindowWidth {
+            id: Some(anchor_window_id),
+            change: SizeChange::SetProportion(100.0),
+        })
+        .await?;
+
+        // Making the first managed column fill the niri work area forces the
+        // scrolling viewport to its left edge. Shrinking the complete group
+        // afterwards keeps that edge fixed and leaves the docked panel's side
+        // of the output unused by tiled windows.
+        sleep(DOCK_SETTLE_DELAY).await;
+        self.refresh_windows(niri).await?;
+        let focused_window_id = self
+            .windows
+            .values()
+            .find(|window| window.is_focused)
+            .map(|window| window.id);
+        for action in resize_dock_content_actions(placement) {
+            niri.action(action).await?;
+        }
+        if let Some(action) =
+            dock_viewport_restore_action(anchor_window_id, restore_window_id, focused_window_id)
+        {
+            niri.action(action).await?;
+        }
+        self.dock_viewport_reflow.insert(
+            output_name.to_owned(),
+            DockViewportReflow {
+                started_at: Instant::now(),
+                ..reflow
+            },
+        );
+        Ok(())
+    }
+
+    fn is_internal_dock_viewport_focus(&self, output_name: &str, window_id: u64) -> bool {
+        self.dock_viewport_reflow
+            .get(output_name)
+            .is_some_and(|reflow| {
+                reflow.started_at.elapsed() < DOCK_VIEWPORT_REFLOW_GRACE
+                    && (window_id == reflow.anchor_window_id
+                        || Some(window_id) == reflow.restore_window_id)
+            })
     }
 
     async fn maximize_column(&mut self) -> Result<String> {
@@ -1319,6 +1617,7 @@ impl State {
             active.side = panel.side;
         }
         self.dock_maximize_restore.remove(output_name);
+        self.dock_viewport_reflow.remove(output_name);
         Ok(())
     }
 
@@ -1401,6 +1700,7 @@ impl State {
             return Err(error);
         }
         self.dock_maximize_restore.remove(output_name);
+        self.dock_viewport_reflow.remove(output_name);
 
         tracing::info!(
             panel = active.name,
@@ -1802,6 +2102,18 @@ impl State {
             .map(|window| (window.id, window))
             .collect();
         Ok(())
+    }
+
+    async fn live_workspace_active_window_id(workspace_id: u64) -> Result<Option<u64>> {
+        let mut niri = NiriClient::connect().await?;
+        let Response::Workspaces(workspaces) = niri.request(Request::Workspaces).await? else {
+            bail!("niri returned an unexpected response while reading workspaces");
+        };
+        workspaces
+            .into_iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .map(|workspace| workspace.active_window_id)
+            .with_context(|| format!("niri no longer reports workspace {workspace_id}"))
     }
 
     async fn output_logical_width(niri: &mut NiriClient, output_name: &str) -> Result<f64> {
@@ -2575,6 +2887,8 @@ impl State {
     }
 
     async fn handle_niri_event(&mut self, event: Event) {
+        self.dock_viewport_reflow
+            .retain(|_, reflow| reflow.started_at.elapsed() < DOCK_VIEWPORT_REFLOW_GRACE);
         let reconcile_panel_storage = matches!(
             &event,
             Event::WorkspacesChanged { .. }
@@ -2720,12 +3034,17 @@ impl State {
                     })
                 });
             if let Some(output_name) = docked_output {
-                let preferred_host_id = self
-                    .workspaces
-                    .get(&workspace_id)
-                    .and_then(|workspace| workspace.active_window_id);
+                let target_workspace = self.workspaces.get(&workspace_id);
+                let preferred_host_id =
+                    target_workspace.and_then(|workspace| workspace.active_window_id);
+                let align_viewport = target_workspace.is_some_and(|workspace| workspace.is_focused);
                 if let Err(error) = self
-                    .dock_active_panel(&output_name, workspace_id, preferred_host_id, false)
+                    .dock_active_panel(
+                        &output_name,
+                        workspace_id,
+                        preferred_host_id,
+                        align_viewport,
+                    )
                     .await
                 {
                     tracing::warn!(%error, "failed to move docked panel to active workspace");
@@ -2746,6 +3065,7 @@ impl State {
                 .get(&workspace_id)
                 .filter(|workspace| workspace.is_active)
                 .and_then(|workspace| workspace.output.clone())
+            && !self.is_internal_dock_viewport_focus(&output_name, host_window_id)
             && self.active.get(&output_name).is_some_and(|active| {
                 active.workspace_id == workspace_id
                     && active.restore_window_id != Some(host_window_id)
@@ -2755,7 +3075,7 @@ impl State {
                         .is_some_and(|runtime| runtime.docked)
             })
             && let Err(error) = self
-                .dock_active_panel(&output_name, workspace_id, Some(host_window_id), false)
+                .sync_docked_host_focus(&output_name, workspace_id, host_window_id)
                 .await
         {
             tracing::warn!(%error, "failed to pair docked panel with active window");
@@ -3268,11 +3588,11 @@ mod tests {
                     x: PositionChange::AdjustFixed(-4.0),
                     y: PositionChange::AdjustFixed(0.0),
                 },
+                Action::FocusWindow { id: 11 },
                 Action::SetWindowWidth {
                     id: Some(11),
                     change: SizeChange::SetProportion(70.0),
                 },
-                Action::FocusWindow { id: 11 },
             ]
         ));
         assert!(
@@ -3328,6 +3648,42 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_dock_keeps_its_geometry_while_following_a_workspace() {
+        let placement = DockPlacement {
+            workspace_id: 8,
+            panel_width: DOCKED_WIDTH,
+            content_width: 0.70,
+            windows: vec![DockWindowPlacement {
+                window_id: 21,
+                column_idx: 1,
+                original_width: 1600,
+            }],
+        };
+        let actions = dock_workspace_follow_actions(42, Some(7), 8, &placement, None);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::MoveWindowToWorkspace {
+                    window_id: Some(42),
+                    reference: WorkspaceReferenceArg::Id(8),
+                    focus: false,
+                },
+                Action::SetWindowWidth {
+                    id: Some(21),
+                    change: SizeChange::SetProportion(70.0),
+                },
+            ]
+        ));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::MoveWindowToFloating { .. }
+                | Action::SetWindowHeight { .. }
+                | Action::MoveFloatingWindow { .. }
+        )));
+    }
+
+    #[test]
     fn dock_preserves_the_ratio_of_two_side_by_side_windows() {
         let placement = DockPlacement {
             workspace_id: 7,
@@ -3365,6 +3721,108 @@ mod tests {
     }
 
     #[test]
+    fn dock_viewport_uses_the_leftmost_managed_column_as_its_anchor() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            panel_width: DOCKED_WIDTH,
+            content_width: 0.70,
+            windows: vec![
+                DockWindowPlacement {
+                    window_id: 31,
+                    column_idx: 3,
+                    original_width: 900,
+                },
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 1000,
+                },
+                DockWindowPlacement {
+                    window_id: 21,
+                    column_idx: 2,
+                    original_width: 800,
+                },
+            ],
+        };
+
+        assert_eq!(dock_viewport_anchor_id(&placement), Some(11));
+        assert!(dock_placement_contains_column(&placement, 2));
+        assert!(!dock_placement_contains_column(&placement, 4));
+    }
+
+    #[test]
+    fn dock_activation_anchors_before_resizing_without_a_full_width_pulse() {
+        let placement = DockPlacement {
+            workspace_id: 7,
+            panel_width: DOCKED_WIDTH,
+            content_width: 0.70,
+            windows: vec![
+                DockWindowPlacement {
+                    window_id: 11,
+                    column_idx: 1,
+                    original_width: 800,
+                },
+                DockWindowPlacement {
+                    window_id: 21,
+                    column_idx: 2,
+                    original_width: 1200,
+                },
+            ],
+        };
+        let actions = anchored_resize_dock_content_actions(&placement, Some(21));
+
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::FocusWindow { id: 11 },
+                Action::SetWindowWidth {
+                    id: Some(11),
+                    change: SizeChange::SetProportion(28.0),
+                },
+                Action::SetWindowWidth {
+                    id: Some(21),
+                    change: SizeChange::SetProportion(42.0),
+                },
+                Action::FocusWindow { id: 21 },
+            ]
+        ));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            Action::SetWindowWidth {
+                change: SizeChange::SetProportion(100.0),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn dock_viewport_does_not_restore_over_a_newer_user_focus() {
+        assert!(matches!(
+            dock_viewport_restore_action(11, Some(21), Some(11)),
+            Some(Action::FocusWindow { id: 21 })
+        ));
+        assert!(dock_viewport_restore_action(11, Some(21), Some(31)).is_none());
+        assert!(dock_viewport_restore_action(11, Some(11), Some(11)).is_none());
+    }
+
+    #[test]
+    fn dock_viewport_reflow_only_suppresses_its_own_focus_events() {
+        let mut state = test_state();
+        state.dock_viewport_reflow.insert(
+            "DP-1".into(),
+            DockViewportReflow {
+                anchor_window_id: 11,
+                restore_window_id: Some(21),
+                started_at: Instant::now(),
+            },
+        );
+
+        assert!(state.is_internal_dock_viewport_focus("DP-1", 11));
+        assert!(state.is_internal_dock_viewport_focus("DP-1", 21));
+        assert!(!state.is_internal_dock_viewport_focus("DP-1", 31));
+    }
+
+    #[test]
     fn changing_dock_width_moves_the_panel_and_resizes_two_windows() {
         let placement = DockPlacement {
             workspace_id: 7,
@@ -3383,7 +3841,7 @@ mod tests {
                 },
             ],
         };
-        let actions = dock_width_actions(42, 0, &placement);
+        let actions = dock_width_actions(42, 0, &placement, None);
 
         assert_eq!(actions.len(), 4);
         assert!(matches!(
