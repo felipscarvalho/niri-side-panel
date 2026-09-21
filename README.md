@@ -169,6 +169,9 @@ Quando há um painel ativo, ações no topo do popout permitem fixar a aplicaç�
 acoplá-la como painel floating adaptativo ou expandir sua largura temporariamente
 para 95% da área útil. Enquanto estiver acoplado, um slider ajusta sua largura
 do mínimo aceito pela aplicação (nunca menos de 30%) até 50%.
+Menus e popouts interativos da DankBar podem receber o foco sem fechar um painel
+aberto. Cliques no desktop ou em outra janela continuam respeitando as opções
+de fechamento automático.
 
 As configurações do plugin no DMS controlam:
 

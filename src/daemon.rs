@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use niri_ipc::{
-    Action, Event, PositionChange, Request, Response, SizeChange, Window, Workspace,
-    WorkspaceReferenceArg,
+    Action, Event, LayerSurface, LayerSurfaceKeyboardInteractivity, PositionChange, Request,
+    Response, SizeChange, Window, Workspace, WorkspaceReferenceArg,
 };
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -281,6 +281,14 @@ fn dock_viewport_restore_action(
         .flatten()
         .filter(|id| *id != anchor_window_id)
         .map(|id| Action::FocusWindow { id })
+}
+
+fn dms_has_interactive_layer_on_output(layers: &[LayerSurface], output_name: &str) -> bool {
+    layers.iter().any(|layer| {
+        layer.output == output_name
+            && layer.namespace.starts_with("dms:")
+            && layer.keyboard_interactivity != LayerSurfaceKeyboardInteractivity::None
+    })
 }
 
 fn maximized_dock_placement(
@@ -2116,6 +2124,14 @@ impl State {
             .with_context(|| format!("niri no longer reports workspace {workspace_id}"))
     }
 
+    async fn dms_owns_null_focus(output_name: &str) -> Result<bool> {
+        let mut niri = NiriClient::connect().await?;
+        let Response::Layers(layers) = niri.request(Request::Layers).await? else {
+            bail!("niri returned an unexpected response while reading layer surfaces");
+        };
+        Ok(dms_has_interactive_layer_on_output(&layers, output_name))
+    }
+
     async fn output_logical_width(niri: &mut NiriClient, output_name: &str) -> Result<f64> {
         let Response::Outputs(outputs) = niri.request(Request::Outputs).await? else {
             bail!("niri returned an unexpected response while reading outputs");
@@ -3014,10 +3030,28 @@ impl State {
             if let Err(error) = self.deflect_hidden_panel_focus(focused_id).await {
                 tracing::warn!(%error, "failed to deflect focus from a parked panel");
             }
-            if let Some(output_name) = self.output_to_close_after_focus_change(focused_id)
-                && let Err(error) = self.hide_output(&output_name, HideTrigger::FocusLost).await
-            {
-                tracing::warn!(%error, "failed to close panel after focus loss");
+            if let Some(output_name) = self.output_to_close_after_focus_change(focused_id) {
+                let dms_owns_focus = if focused_id.is_none() {
+                    match Self::dms_owns_null_focus(&output_name).await {
+                        Ok(owns_focus) => owns_focus,
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to inspect layer-shell focus");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if dms_owns_focus {
+                    tracing::debug!(
+                        output = output_name,
+                        "kept panel open while an interactive DMS layer has focus"
+                    );
+                } else if let Err(error) =
+                    self.hide_output(&output_name, HideTrigger::FocusLost).await
+                {
+                    tracing::warn!(%error, "failed to close panel after focus loss");
+                }
             }
         }
 
@@ -3346,7 +3380,7 @@ impl Drop for SocketGuard {
 
 #[cfg(test)]
 mod tests {
-    use niri_ipc::WindowLayout;
+    use niri_ipc::{Layer, WindowLayout};
 
     use super::*;
     use crate::config::EXAMPLE_CONFIG;
@@ -3803,6 +3837,36 @@ mod tests {
         ));
         assert!(dock_viewport_restore_action(11, Some(21), Some(31)).is_none());
         assert!(dock_viewport_restore_action(11, Some(11), Some(11)).is_none());
+    }
+
+    #[test]
+    fn only_interactive_dms_layers_preserve_a_panel_on_null_focus() {
+        let mut layer = LayerSurface {
+            namespace: "dms:popout".into(),
+            output: "DP-1".into(),
+            layer: Layer::Overlay,
+            keyboard_interactivity: LayerSurfaceKeyboardInteractivity::OnDemand,
+        };
+
+        assert!(dms_has_interactive_layer_on_output(
+            std::slice::from_ref(&layer),
+            "DP-1"
+        ));
+        assert!(!dms_has_interactive_layer_on_output(
+            std::slice::from_ref(&layer),
+            "HDMI-A-1"
+        ));
+
+        layer.namespace = "dms:bar".into();
+        layer.keyboard_interactivity = LayerSurfaceKeyboardInteractivity::None;
+        assert!(!dms_has_interactive_layer_on_output(
+            std::slice::from_ref(&layer),
+            "DP-1"
+        ));
+
+        layer.namespace = "other-shell:menu".into();
+        layer.keyboard_interactivity = LayerSurfaceKeyboardInteractivity::Exclusive;
+        assert!(!dms_has_interactive_layer_on_output(&[layer], "DP-1"));
     }
 
     #[test]
